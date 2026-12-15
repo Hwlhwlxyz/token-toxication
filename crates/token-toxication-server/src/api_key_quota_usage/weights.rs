@@ -4,9 +4,10 @@
 //! used the account in the same span, so only the ratios between entries
 //! matter. A span with a single key never consults it.
 //!
-//! The values live in `weights.json`, which is compiled in. A file named
-//! [`FILE_NAME`] beside the database replaces it without a rebuild. It is read
-//! on every request, so an edit takes effect at once.
+//! The values live in `key-quota-weights.json` in this directory, which is
+//! compiled in. A file of the same name ([`FILE_NAME`]) beside the database
+//! replaces it without a rebuild. It is read on every request, so an edit
+//! takes effect at once, for the stored history too.
 
 use std::{collections::BTreeMap, path::Path};
 
@@ -14,7 +15,7 @@ use serde::Deserialize;
 
 /// Looked for in the database's directory.
 pub(crate) const FILE_NAME: &str = "key-quota-weights.json";
-const BUILT_IN: &str = include_str!("weights.json");
+const BUILT_IN: &str = include_str!("key-quota-weights.json");
 
 /// Cost per million tokens.
 #[derive(Debug, Clone, Copy, Deserialize)]

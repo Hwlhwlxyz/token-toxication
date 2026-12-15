@@ -114,6 +114,10 @@ pub fn admin_routes(state: AppState) -> Router<AppState> {
             "/provider-accounts/{id}/codex/key-usage",
             get(crate::api_key_quota_usage::get_codex_key_usage),
         )
+        .route(
+            "/provider-accounts/{id}/codex/key-usage/cycles",
+            get(crate::api_key_quota_usage::get_codex_key_usage_cycles),
+        )
         .route("/oauth/antigravity/start", post(start_antigravity_oauth))
         .route("/oauth/codex/device/start", post(start_codex_device_oauth))
         .route(
