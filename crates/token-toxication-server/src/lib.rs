@@ -2,6 +2,7 @@ pub mod account_concurrency;
 pub mod acme;
 pub mod analytics;
 pub mod antigravity_oauth;
+pub(crate) mod api_key_quota_usage;
 pub mod auth;
 pub mod codex_catalog;
 pub(crate) mod codex_context;
