@@ -14,9 +14,10 @@
 //! - A sample is *quiet* when no attempt was running while it was taken and
 //!   none finished in the `SETTLE_SECONDS` before it. Upstream percentages lag
 //!   behind requests, so only quiet samples are trusted as boundaries.
-//! - The rise between two consecutive quiet samples is split between the keys
-//!   whose attempts finished in that span, in proportion to weighted tokens.
-//!   A rise in a span without attempts is external use.
+//! - The rise between two consecutive quiet samples goes to the keys whose
+//!   attempts finished in that span. One key takes all of it; several keys
+//!   share it in proportion to the estimated cost of their attempts (see
+//!   [`weights`]). A rise in a span without attempts is external use.
 //! - The span after the last quiet sample is provisional: it is split the same
 //!   way, and a rise that no finished attempt explains is reported as pending.
 //!
@@ -24,9 +25,13 @@
 //! point per span. The error moves between neighbouring spans and does not
 //! accumulate over the cycle.
 //!
-//! The weights follow API pricing ratios. They are not the upstream metering.
+//! Use of the account outside this relay is only visible in spans without
+//! attempts. When it overlaps relay use, the keys in that span are charged for
+//! it: upstream reports one total, so the two cannot be told apart here.
 
-use std::collections::BTreeMap;
+mod weights;
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use axum::{
     Json,
@@ -36,6 +41,7 @@ use chrono::{DateTime, Duration, Utc};
 use rusqlite::{Connection, params};
 use serde::Serialize;
 
+use self::weights::Weights;
 use crate::{AppState, codex_subscription::is_codex_subscription_auth, db::Db, error::AppError};
 
 const WEEK_SECONDS: i64 = 604_800;
@@ -45,9 +51,6 @@ const RESET_TOLERANCE_SECONDS: i64 = 120;
 const SETTLE_SECONDS: i64 = 30;
 /// One weekly cycle plus slack, so the scan stays bounded.
 const LOOKBACK_DAYS: i64 = 8;
-const UNCACHED_INPUT_WEIGHT: f64 = 1.0;
-const CACHED_INPUT_WEIGHT: f64 = 0.1;
-const OUTPUT_WEIGHT: f64 = 8.0;
 
 /// One observation of the weekly window of the default `codex` limit.
 #[derive(Debug, Clone)]
@@ -68,17 +71,14 @@ pub(crate) struct Attempt {
     pub uncached_input_tokens: u64,
     pub cached_input_tokens: u64,
     pub output_tokens: u64,
+    pub model: String,
+    /// Estimated quota cost from [`Weights::cost`], in an arbitrary unit.
+    pub cost: f64,
+    /// False when `cost` comes from the fallback rates.
+    pub priced: bool,
     /// The upstream accepted the attempt (2xx, or output had started), so it
     /// consumed quota even when no token usage was recorded.
     pub ran: bool,
-}
-
-impl Attempt {
-    fn weight(&self) -> f64 {
-        self.uncached_input_tokens as f64 * UNCACHED_INPUT_WEIGHT
-            + self.cached_input_tokens as f64 * CACHED_INPUT_WEIGHT
-            + self.output_tokens as f64 * OUTPUT_WEIGHT
-    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -115,6 +115,8 @@ pub struct CycleUsage {
     /// Points after the last quiet sample that no finished attempt explains
     /// yet, usually because the requests are still running.
     pub pending_points: f64,
+    /// Models used in the cycle that the weights file has no entry for.
+    pub unpriced_models: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -182,6 +184,14 @@ pub(crate) fn attribute(
         keys: Vec::new(),
         external_points: 0.0,
         pending_points: 0.0,
+        unpriced_models: attempts
+            .iter()
+            .filter(|attempt| !attempt.priced)
+            .map(|attempt| attempt.model.as_str())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
     };
     let mut keys = BTreeMap::<&str, KeyUsage>::new();
     for &attempt in &attempts {
@@ -270,17 +280,17 @@ fn split<'a>(
     if rise <= 0.0 {
         return 0.0;
     }
-    let total_weight: f64 = span.iter().map(|attempt| attempt.weight()).sum();
+    let total_cost: f64 = span.iter().map(|attempt| attempt.cost).sum();
     // Attempts that ran but lost their usage (a client disconnect, for
     // example) share by count. Attempts that only failed explain nothing, or
     // a key bounced off an externally exhausted account would be charged.
     let ran = span.iter().filter(|attempt| attempt.ran).count();
-    if total_weight <= 0.0 && ran == 0 {
+    if total_cost <= 0.0 && ran == 0 {
         return rise;
     }
     for &attempt in span {
-        let part = if total_weight > 0.0 {
-            rise * attempt.weight() / total_weight
+        let part = if total_cost > 0.0 {
+            rise * attempt.cost / total_cost
         } else if attempt.ran {
             rise / ran as f64
         } else {
@@ -306,6 +316,7 @@ fn load(
     conn: &Connection,
     account_id: &str,
     now: DateTime<Utc>,
+    weights: &Weights,
 ) -> Result<(Vec<WeeklySample>, Vec<Attempt>), rusqlite::Error> {
     let since = now - Duration::days(LOOKBACK_DAYS);
     let mut samples = Vec::new();
@@ -363,7 +374,10 @@ fn load(
     let mut attempts = Vec::new();
     let mut stmt = conn.prepare(
         "SELECT api_key_id, input_tokens, cached_input_tokens, output_tokens, status_code,
-                output_started, created_at, latency_ms
+                output_started, created_at, latency_ms,
+                COALESCE(upstream_model, model, 'unknown'),
+                CASE WHEN json_valid(request_summary)
+                     THEN json_extract(request_summary, '$.serviceTier') END
          FROM request_logs WHERE provider_account_id = ?1 AND created_at >= ?2",
     )?;
     let mut rows = stmt.query(params![account_id, since.to_rfc3339()])?;
@@ -376,14 +390,20 @@ fn load(
         // `latency_ms` counts from acquiring the running-request slot, which is
         // when the attempt starts to occupy the account.
         let latency = Duration::milliseconds(row.get(7)?);
+        // `input_tokens` includes the cached part.
+        let tokens: (u64, u64, u64) = (input.saturating_sub(cached), cached, row.get(3)?);
+        let model: String = row.get(8)?;
+        let tier: Option<String> = row.get(9)?;
         attempts.push(Attempt {
             api_key_id: row.get(0)?,
             started_at: finished_at - latency,
             finished_at,
-            // `input_tokens` includes the cached part.
-            uncached_input_tokens: input.saturating_sub(cached),
-            cached_input_tokens: cached,
-            output_tokens: row.get(3)?,
+            uncached_input_tokens: tokens.0,
+            cached_input_tokens: tokens.1,
+            output_tokens: tokens.2,
+            cost: weights.cost(&model, tier.as_deref(), tokens),
+            priced: weights.prices(&model),
+            model,
             ran: (200..300).contains(&status) || row.get(5)?,
         });
     }
@@ -397,11 +417,14 @@ pub(crate) async fn account_usage(
     account_id: &str,
     now: DateTime<Utc>,
     running_since: Option<DateTime<Utc>>,
+    weights_dir: &std::path::Path,
 ) -> Result<Option<CycleUsage>, AppError> {
     let account_id = account_id.to_owned();
+    let weights_dir = weights_dir.to_owned();
     db.analytics
         .read(move |conn| {
-            let (samples, attempts) = load(conn, &account_id, now)?;
+            let weights = Weights::load(&weights_dir);
+            let (samples, attempts) = load(conn, &account_id, now, &weights)?;
             Ok(attribute(&samples, &attempts, running_since))
         })
         .await
@@ -431,7 +454,10 @@ pub async fn get_codex_key_usage(
         Duration::from_std(state.relay_stream_max_duration)
             .map_or(now - Duration::days(LOOKBACK_DAYS), |limit| now - limit)
     });
-    let mut cycle = account_usage(&state.db, &id, now, running_since).await?;
+    // The weights file sits beside the database.
+    let database = &state.config.database_path;
+    let weights_dir = database.parent().unwrap_or(database);
+    let mut cycle = account_usage(&state.db, &id, now, running_since, weights_dir).await?;
     if let Some(cycle) = &mut cycle {
         let names: BTreeMap<String, String> = state
             .db
