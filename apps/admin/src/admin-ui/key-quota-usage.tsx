@@ -33,6 +33,7 @@ type CycleUsage = {
   keys: KeyUsage[];
   externalPoints: number;
   pendingPoints: number;
+  unpricedModels?: string[];
 };
 
 type KeyUsageResponse = {
@@ -54,7 +55,9 @@ const copy = {
     provisional: "includes a provisional estimate",
     running: (count: number) =>
       `${count} request(s) running on this account; the latest figures are provisional.`,
-    note: "Estimated by splitting each rise of the account's weekly percentage between the keys in use at the time, by weighted tokens. Upstream reports whole percentages, so expect about one point of error.",
+    note: "Each rise of the account's weekly percentage goes to the key in use at the time. When several keys were in use, it is split by the estimated cost of their requests (tokens at each model's list price). Upstream reports whole percentages, so expect about one point of error. Direct use of the account that overlaps a key's use is counted against that key.",
+    unpriced: (models: string) =>
+      `No price configured for: ${models}. Their requests are weighed at the fallback rates.`,
     empty: "No weekly quota samples for this account yet.",
     failed: "Could not load key usage",
   },
@@ -70,7 +73,8 @@ const copy = {
     pending: "暂未归属",
     provisional: "含暂估",
     running: (count: number) => `该账号有 ${count} 个请求正在进行，最新数字为暂估。`,
-    note: "估算方法：账号周额度百分比每次上涨，按当时在用的各 Key 的加权 token 比例分摊。上游只给整数百分比，误差约 1 个百分点。",
+    note: "估算方法：账号周额度百分比每次上涨，归给当时在用的 Key；多个 Key 同时在用时，按各自请求的估算消耗（token 数 × 模型单价）拆分。上游只给整数百分比，误差约 1 个百分点。在本服务之外直接使用账号，如果与某个 Key 的使用时间重叠，会被算到那个 Key 上。",
+    unpriced: (models: string) => `以下模型没有配置单价，按默认单价估算：${models}`,
     empty: "该账号还没有周额度取样数据。",
     failed: "无法加载 Key 用量",
   },
@@ -240,6 +244,11 @@ export function KeyQuotaUsageView({ result }: { result: KeyUsageResult }) {
             </p>
           ) : null}
           <p className="mt-3 text-xs text-muted-foreground">{text.note}</p>
+          {cycle.unpricedModels?.length ? (
+            <p className="mt-2 text-xs text-muted-foreground">
+              {text.unpriced(cycle.unpricedModels.join(", "))}
+            </p>
+          ) : null}
         </>
       ) : (
         <p className="mt-1 text-xs text-muted-foreground">{text.empty}</p>

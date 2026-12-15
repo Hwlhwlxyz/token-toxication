@@ -4,6 +4,9 @@ use serde_json::json;
 
 use super::*;
 
+/// No weights file is ever placed here, so the built-in values apply.
+const NO_WEIGHTS_FILE: &str = "no-such-directory";
+
 /// Reset time of the cycle under test, so the cycle started before `at(0)`.
 const RESET: i64 = 500_000;
 
@@ -20,8 +23,21 @@ fn sample(seconds: i64, used: f64) -> WeeklySample {
     }
 }
 
-/// An attempt that ran, with (uncached input, cached input, output) tokens.
+/// An attempt that ran, with (uncached input, cached input, output) tokens, on
+/// a model without an entry: the fallback rates are 50, 2.5 and 250.
 fn attempt(key: &str, start: i64, end: i64, tokens: (u64, u64, u64)) -> Attempt {
+    attempt_on("some-model", None, key, start, end, tokens)
+}
+
+fn attempt_on(
+    model: &str,
+    tier: Option<&str>,
+    key: &str,
+    start: i64,
+    end: i64,
+    tokens: (u64, u64, u64),
+) -> Attempt {
+    let weights = Weights::built_in();
     Attempt {
         api_key_id: key.into(),
         started_at: at(start),
@@ -29,6 +45,9 @@ fn attempt(key: &str, start: i64, end: i64, tokens: (u64, u64, u64)) -> Attempt 
         uncached_input_tokens: tokens.0,
         cached_input_tokens: tokens.1,
         output_tokens: tokens.2,
+        model: model.into(),
+        cost: weights.cost(model, tier, tokens),
+        priced: weights.prices(model),
         ran: true,
     }
 }
@@ -70,13 +89,13 @@ fn a_key_alone_between_two_quiet_samples_gets_the_whole_rise() {
 }
 
 #[test]
-fn overlapping_keys_share_a_rise_by_weighted_tokens() {
+fn overlapping_keys_share_a_rise_by_estimated_cost() {
     let usage = attribute(
         &[sample(0, 0.0), sample(300, 8.0)],
         &[
             attempt("uncached", 100, 200, (1000, 0, 0)),
-            attempt("cached", 110, 190, (0, 10_000, 0)),
-            attempt("output", 120, 210, (0, 0, 250)),
+            attempt("cached", 110, 190, (0, 20_000, 0)),
+            attempt("output", 120, 210, (0, 0, 400)),
         ],
         None,
     )
@@ -86,6 +105,114 @@ fn overlapping_keys_share_a_rise_by_weighted_tokens() {
     assert!(close(points(&usage, "output"), 4.0));
     assert_eq!(usage.keys[0].api_key_id, "output");
     assert_eq!(usage.external_points, 0.0);
+}
+
+#[test]
+fn keys_on_different_models_share_a_rise_by_the_price_of_each_model() {
+    // The same tokens cost 100 times more on gpt-6-astra than on gpt-6-luna.
+    let usage = attribute(
+        &[sample(0, 0.0), sample(300, 10.1)],
+        &[
+            attempt_on("gpt-6-astra", None, "dear", 100, 200, (1000, 0, 100)),
+            attempt_on("gpt-6-luna", None, "cheap", 110, 190, (1000, 0, 100)),
+        ],
+        None,
+    )
+    .expect("cycle");
+    assert!(close(points(&usage, "dear"), 10.0));
+    assert!(close(points(&usage, "cheap"), 0.1));
+    assert!(usage.unpriced_models.is_empty());
+}
+
+#[test]
+fn a_service_tier_multiplies_the_cost_and_a_model_can_set_its_own_multiplier() {
+    let weights = Weights::built_in();
+    let tokens = (1_000_000, 0, 0);
+    assert!(close(weights.cost("gpt-6.1-sol", None, tokens), 50e6));
+    assert!(close(
+        weights.cost("gpt-6.1-sol", Some("default"), tokens),
+        50e6
+    ));
+    assert!(close(
+        weights.cost("gpt-6.1-sol", Some("priority"), tokens),
+        125e6
+    ));
+    // gpt-6.2-sol lists its own multiplier of 2.
+    assert!(close(
+        weights.cost("gpt-6.2-sol", Some("priority"), tokens),
+        100e6
+    ));
+}
+
+#[test]
+fn a_model_without_an_entry_uses_the_fallback_rates_and_is_reported() {
+    let weights = Weights::built_in();
+    assert!(!weights.prices("brand-new-model"));
+    assert!(close(
+        weights.cost("brand-new-model", None, (1000, 1000, 1000)),
+        50_000.0 + 2_500.0 + 250_000.0
+    ));
+    // A dated snapshot uses the entry of its model, and the longest match wins.
+    assert!(weights.prices("gpt-6.2-sol-2026-11-01"));
+    assert!(!weights.prices("gpt-6.2-solar"));
+    assert!(close(
+        weights.cost("gpt-6-astra-2026-09-01", None, (1000, 0, 0)),
+        250_000.0
+    ));
+
+    let usage = attribute(
+        &[sample(0, 0.0), sample(300, 1.0)],
+        &[
+            attempt_on("gpt-6-sol", None, "a", 100, 200, (100, 0, 0)),
+            attempt_on("zeta", None, "a", 100, 200, (100, 0, 0)),
+            attempt_on("alpha", None, "a", 100, 200, (100, 0, 0)),
+            attempt_on("zeta", None, "a", 100, 200, (100, 0, 0)),
+        ],
+        None,
+    )
+    .expect("cycle");
+    assert_eq!(usage.unpriced_models, ["alpha", "zeta"]);
+}
+
+#[test]
+fn an_unusable_weights_file_is_rejected_and_a_missing_one_means_the_built_in_values() {
+    assert!(Weights::parse("not json").is_err());
+    assert!(Weights::parse(r#"{"models": {}}"#).is_err());
+    let negative = r#"{"fallback": {"input": -1, "cachedInput": 0, "output": 1}}"#;
+    assert!(Weights::parse(negative).is_err());
+    let zero_tier = r#"{"fallback": {"input": 1, "cachedInput": 0, "output": 1},
+                        "tiers": {"priority": 0}}"#;
+    assert!(Weights::parse(zero_tier).is_err());
+
+    let custom = r#"{"fallback": {"input": 1, "cachedInput": 0.5, "output": 2},
+                     "models": {"m": {"input": 10, "cachedInput": 0, "output": 0,
+                                      "tiers": {"fast": 3}}}}"#;
+    let custom = Weights::parse(custom).expect("custom weights");
+    assert!(close(custom.cost("m", Some("fast"), (2, 9, 9)), 60.0));
+    assert!(close(custom.cost("other", Some("fast"), (2, 2, 2)), 7.0));
+
+    let missing = Weights::load(Path::new(NO_WEIGHTS_FILE));
+    assert!(missing.prices("gpt-5.6-sol"));
+}
+
+#[test]
+fn a_weights_file_beside_the_database_replaces_the_built_in_values() {
+    let dir = std::env::temp_dir().join(format!("tt-key-quota-weights-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create test directory");
+    let file = dir.join(weights::FILE_NAME);
+
+    let custom = r#"{"fallback": {"input": 1, "cachedInput": 1, "output": 1},
+                     "models": {"only-here": {"input": 7, "cachedInput": 0, "output": 0}}}"#;
+    std::fs::write(&file, custom).expect("write weights file");
+    let loaded = Weights::load(&dir);
+    assert!(loaded.prices("only-here"));
+    assert!(!loaded.prices("gpt-5.6-sol"));
+
+    // An unusable file falls back to the built-in values rather than failing.
+    std::fs::write(&file, "{").expect("write broken weights file");
+    assert!(Weights::load(&dir).prices("gpt-5.6-sol"));
+
+    std::fs::remove_dir_all(&dir).expect("remove test directory");
 }
 
 #[test]
@@ -339,14 +466,26 @@ async fn reads_samples_stored_by_capacity_sampling_and_attempts_from_request_log
         }))
         .expect("quota fixture")
     };
-    let log = |id: &str, key: &str, account: &str, end: i64, output: u64| {
-        serde_json::from_value(json!({
+    let log =
+        |id: &str, key: &str, account: &str, end: i64, output: u64| -> crate::models::RequestLog {
+            serde_json::from_value(json!({
             "id": id, "apiKeyId": key, "providerAccountId": account, "method": "POST",
             "path": "/responses", "statusCode": 200, "latencyMs": 60_000, "inputTokens": 1000,
             "cachedInputTokens": 1000, "outputTokens": output, "costUsd": 0.0, "createdAt": at(end)
         }))
         .expect("request log fixture")
-    };
+        };
+    // The second attempt names its upstream model and service tier.
+    let mut priority = log("2", "key-b", "account-a", 300, 200);
+    priority.model = Some("client-alias".into());
+    priority.upstream_model = Some("gpt-5.6-sol".into());
+    priority.request_summary = Some(
+        serde_json::from_value(json!({
+            "usageComplete": true, "attemptStartedAt": at(240), "serviceTier": "priority",
+            "topLevelKeys": [], "bodyBytes": 0, "stream": true, "strippedParams": []
+        }))
+        .expect("request summary fixture"),
+    );
     for (seconds, used) in [(0, 10.0), (600, 16.0)] {
         db.record_capacity_sample(&quota(used), at(seconds), at(seconds + 1), true, at(0))
             .await
@@ -354,28 +493,43 @@ async fn reads_samples_stored_by_capacity_sampling_and_attempts_from_request_log
     }
     for entry in [
         log("1", "key-a", "account-a", 200, 100),
-        log("2", "key-b", "account-a", 300, 200),
+        priority,
         log("3", "key-b", "other-account", 300, 900),
     ] {
         db.insert_request_log(entry).await.expect("insert log");
     }
 
-    let usage = account_usage(&db, "account-a", at(700), None)
+    let usage = account_usage(&db, "account-a", at(700), None, Path::new(NO_WEIGHTS_FILE))
         .await
         .expect("read usage")
         .expect("cycle");
     assert_eq!(usage.used_percent, 16.0);
     assert_eq!(usage.cycle_reset_at, at(RESET));
-    // Cached input weighs 0.1 and output 8: 900 against 1700.
-    assert!(close(points(&usage, "key-a"), 6.0 * 900.0 / 2600.0));
-    assert!(close(points(&usage, "key-b"), 6.0 * 1700.0 / 2600.0));
+    // key-a, model unknown: 1000 cached at 2.5 and 100 output at 250.
+    // key-b, gpt-5.6-sol at priority: (1000 at 12.5 and 200 at 750) times 2.5.
+    let (cost_a, cost_b) = (27_500.0, 406_250.0);
+    assert!(close(
+        points(&usage, "key-a"),
+        6.0 * cost_a / (cost_a + cost_b)
+    ));
+    assert!(close(
+        points(&usage, "key-b"),
+        6.0 * cost_b / (cost_a + cost_b)
+    ));
+    assert_eq!(usage.unpriced_models, ["unknown"]);
     assert_eq!(usage.keys[0].api_key_id, "key-b");
     assert_eq!(usage.keys[0].cached_input_tokens, 1000);
     assert_eq!(usage.keys[0].uncached_input_tokens, 0);
     assert!(close(usage.external_points, 10.0));
 
-    let none = account_usage(&db, "other-account", at(700), None)
-        .await
-        .expect("read usage");
+    let none = account_usage(
+        &db,
+        "other-account",
+        at(700),
+        None,
+        Path::new(NO_WEIGHTS_FILE),
+    )
+    .await
+    .expect("read usage");
     assert!(none.is_none());
 }

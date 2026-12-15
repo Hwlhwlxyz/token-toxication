@@ -122,4 +122,13 @@ describe("Weekly quota by API key", () => {
     expect(markup).toContain("Could not load key usage");
     expect(markup).toContain("503 Service Unavailable");
   });
+
+  it("names models that have no configured price", () => {
+    const html = render({
+      usage: { runningRequests: 0, cycle: { ...cycle, unpricedModels: ["new-model", "other"] } },
+    });
+
+    expect(html).toContain("No price configured for: new-model, other.");
+    expect(render({ usage: { runningRequests: 0, cycle } })).not.toContain("No price configured");
+  });
 });
