@@ -6,6 +6,7 @@ import {
   ChartNoAxesCombinedIcon,
   CheckIcon,
   DatabaseIcon,
+  GaugeIcon,
   KeyRoundIcon,
   LayoutDashboardIcon,
   LogOutIcon,
@@ -60,6 +61,7 @@ import {
   GeminiAccountDialog,
 } from "./admin-ui/accounts";
 import { ApiKeyDetailView, ApiKeysView, CreateKeySheet } from "./admin-ui/api-keys";
+import { KeyQuotaPage } from "./admin-ui/key-quota-usage";
 import { Overview } from "./admin-ui/dashboard";
 import { RequestLogDetailView, RequestLogsView } from "./admin-ui/logs";
 import {
@@ -83,6 +85,7 @@ const navigationIcons: Record<AdminRouteId, ComponentType<{ className?: string }
   "key-detail": KeyRoundIcon,
   accounts: CableIcon,
   "account-detail": CableIcon,
+  "key-quota": GaugeIcon,
   models: DatabaseIcon,
   "model-detail": DatabaseIcon,
   "route-detail": DatabaseIcon,
@@ -392,6 +395,7 @@ function App() {
                         onCreateRoute={() => setIsRouteSheetOpen(true)}
                       />
                     ),
+                    "key-quota": <KeyQuotaPage accounts={accounts} />,
                     "model-detail": (
                       <ModelDetailView
                         accounts={accounts}

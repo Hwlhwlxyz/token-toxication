@@ -1,5 +1,4 @@
 import { QuotaCapacity } from "./quota-capacity";
-import { KeyQuotaUsage } from "./key-quota-usage";
 import { CodexCreditsControl } from "./codex-credits";
 import { useMemo } from "react";
 import type React from "react";
@@ -1109,7 +1108,6 @@ export function CodexAccountDialog({
               </Table>
             </div>
             <QuotaCapacity reports={quota?.capacity ?? []} />
-            <KeyQuotaUsage accountId={account?.id} sampledAfter={quota} />
           </div>
         )}
       </DialogContent>

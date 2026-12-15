@@ -1,15 +1,26 @@
-// Fork-local view: how much of a Codex account's weekly quota each API key used,
-// in the current cycle and in the past cycles the server has stored.
+// Fork-local page: how much of a Codex account's weekly quota each API key
+// used, in the current cycle and in the past cycles the server has stored.
 //
 // Self-contained on purpose, so syncing with upstream rarely conflicts: it calls
 // its endpoints with fetch instead of the generated SDK, and keeps its English
 // and Chinese copy here instead of in the Lingui catalogs.
 import { useEffect, useState } from "react";
 import { useLingui } from "@lingui/react";
+import { RefreshCwIcon } from "lucide-react";
+import { useSearchParams } from "react-router";
 
 import { getStoredToken } from "../api";
-import { formatDate } from "./helpers";
+import { formatDate, isCodexSubscriptionAuth } from "./helpers";
+import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import {
   Table,
   TableBody,
@@ -88,7 +99,15 @@ type KeyUsageCyclesResponse = {
 
 const copy = {
   en: {
-    title: "Weekly quota by API key",
+    pageTitle: "Key quota",
+    pageBody:
+      "How much of a Codex account's weekly quota each API key used, estimated from the quota samples and the request log.",
+    account: "Account",
+    refresh: "Refresh",
+    loading: "Loading…",
+    noAccounts:
+      "No Codex subscription account yet. Quota use by key is tracked for Codex subscription accounts only.",
+    title: "Current cycle",
     summary: (used: string, reset: string, observed: string) =>
       `Account used ${used} this cycle · resets ${reset} · sampled ${observed}`,
     key: "API key",
@@ -117,7 +136,13 @@ const copy = {
     cyclesFailed: "Could not load past cycles",
   },
   zh: {
-    title: "各 API Key 的周额度用量",
+    pageTitle: "Key 额度",
+    pageBody: "每个 Codex 账号的周额度被各 API Key 用了多少，根据额度取样和请求日志估算。",
+    account: "账号",
+    refresh: "刷新",
+    loading: "加载中…",
+    noAccounts: "还没有 Codex 订阅账号。按 Key 统计额度用量只支持 Codex 订阅账号。",
+    title: "当前周期",
     summary: (used: string, reset: string, observed: string) =>
       `账号本周期已用 ${used} · ${reset} 重置 · 取样于 ${observed}`,
     key: "API Key",
@@ -211,12 +236,9 @@ function fetchKeyUsage<T>(
     }));
 }
 
-/** Fetches the per-key usage, or returns null without fetching until the account has a fresh sample. */
-export function loadKeyUsage(
-  accountId: string | undefined,
-  sampledAfter: unknown,
-): Promise<KeyUsageResult> | null {
-  if (!accountId || !sampledAfter) {
+/** Fetches the current cycle's per-key usage, or returns null without fetching when no account is chosen. */
+export function loadKeyUsage(accountId: string | undefined): Promise<KeyUsageResult> | null {
+  if (!accountId) {
     return null;
   }
   return fetchKeyUsage<KeyUsageResponse>(accountId, "").then((result) =>
@@ -224,12 +246,11 @@ export function loadKeyUsage(
   );
 }
 
-/** Fetches the stored cycles, or returns null without fetching until the account has a fresh sample. */
+/** Fetches the stored cycles, or returns null without fetching when no account is chosen. */
 export function loadKeyUsageCycles(
   accountId: string | undefined,
-  sampledAfter: unknown,
 ): Promise<KeyUsageCyclesResult> | null {
-  if (!accountId || !sampledAfter) {
+  if (!accountId) {
     return null;
   }
   return fetchKeyUsage<KeyUsageCyclesResponse>(accountId, "/cycles").then((result) =>
@@ -237,62 +258,109 @@ export function loadKeyUsageCycles(
   );
 }
 
-export function KeyQuotaUsage({
-  accountId,
-  sampledAfter,
-}: {
-  accountId: string | undefined;
-  /** Load once this is set: opening the quota dialog takes a fresh sample first. */
-  sampledAfter: unknown;
-}) {
-  // Remember which request a result belongs to, so a stale one is never shown.
+type AccountOption = { id: string; name: string; authMode: string };
+
+/** The page: one Codex subscription account at a time, chosen with `?account=`. */
+export function KeyQuotaPage({ accounts }: { accounts: readonly AccountOption[] }) {
+  const { i18n } = useLingui();
+  const text: Copy = i18n.locale === "zh" ? copy.zh : copy.en;
+  const [searchParams, setSearchParams] = useSearchParams();
+  const [refreshes, setRefreshes] = useState(0);
+
+  const options = accounts.filter((account) => isCodexSubscriptionAuth(account.authMode));
+  const requested = searchParams.get("account");
+  const account = options.find((option) => option.id === requested) ?? options[0];
+  const accountId = account?.id;
+
+  // Remember which account a result belongs to, so another account's is never shown.
   // The two results are kept apart: the current cycle shows before the history has loaded.
   const [loaded, setLoaded] = useState<{
-    accountId: string | undefined;
-    sampledAfter: unknown;
+    accountId: string;
+    refreshes: number;
     result: KeyUsageResult;
   } | null>(null);
   const [loadedCycles, setLoadedCycles] = useState<{
-    accountId: string | undefined;
-    sampledAfter: unknown;
+    accountId: string;
     result: KeyUsageCyclesResult;
   } | null>(null);
 
   useEffect(() => {
-    const request = loadKeyUsage(accountId, sampledAfter);
-    if (!request) {
+    const request = loadKeyUsage(accountId);
+    if (!request || !accountId) {
       return;
     }
     let cancelled = false;
     void request.then((result) => {
       if (cancelled) return;
-      setLoaded({ accountId, sampledAfter, result });
+      setLoaded({ accountId, refreshes, result });
       // The server answers these reads one at a time and gives up on one that
       // waits a second, so the history is asked for after the current cycle.
-      void loadKeyUsageCycles(accountId, sampledAfter)?.then((cycles) => {
-        if (!cancelled) setLoadedCycles({ accountId, sampledAfter, result: cycles });
+      void loadKeyUsageCycles(accountId)?.then((cycles) => {
+        if (!cancelled) setLoadedCycles({ accountId, result: cycles });
       });
     });
     return () => {
       cancelled = true;
     };
-  }, [accountId, sampledAfter]);
+  }, [accountId, refreshes]);
 
-  const current =
-    loaded && loaded.accountId === accountId && loaded.sampledAfter === sampledAfter
-      ? loaded.result
-      : null;
+  const current = loaded && loaded.accountId === accountId ? loaded : null;
   const currentCycles =
-    loadedCycles &&
-    loadedCycles.accountId === accountId &&
-    loadedCycles.sampledAfter === sampledAfter
-      ? loadedCycles.result
-      : null;
+    loadedCycles && loadedCycles.accountId === accountId ? loadedCycles.result : null;
+
   return (
-    <>
-      {current ? <KeyQuotaUsageView result={current} /> : null}
-      {currentCycles ? <KeyQuotaCyclesView result={currentCycles} /> : null}
-    </>
+    <section className="flex min-w-0 flex-col gap-5" aria-label={text.pageTitle}>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0">
+          <h2 className="text-lg font-semibold">{text.pageTitle}</h2>
+          <p className="text-sm text-muted-foreground">{text.pageBody}</p>
+        </div>
+        {account ? (
+          <div className="flex items-center gap-2">
+            {options.length > 1 ? (
+              <Select value={account.id} onValueChange={(id) => setSearchParams({ account: id })}>
+                <SelectTrigger aria-label={text.account}>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectGroup>
+                    {options.map((option) => (
+                      <SelectItem key={option.id} value={option.id}>
+                        {option.name}
+                      </SelectItem>
+                    ))}
+                  </SelectGroup>
+                </SelectContent>
+              </Select>
+            ) : (
+              <span className="max-w-64 truncate text-sm text-muted-foreground">
+                {account.name}
+              </span>
+            )}
+            <Button
+              variant="outline"
+              onClick={() => setRefreshes((count) => count + 1)}
+              disabled={current?.refreshes !== refreshes}
+            >
+              <RefreshCwIcon data-icon="inline-start" />
+              {text.refresh}
+            </Button>
+          </div>
+        ) : null}
+      </div>
+      {!account ? (
+        <p className="rounded-md border border-dashed p-6 text-center text-sm text-muted-foreground">
+          {text.noAccounts}
+        </p>
+      ) : current ? (
+        <>
+          <KeyQuotaUsageView result={current.result} />
+          {currentCycles ? <KeyQuotaCyclesView result={currentCycles} /> : null}
+        </>
+      ) : (
+        <p className="text-sm text-muted-foreground">{text.loading}</p>
+      )}
+    </section>
   );
 }
 
@@ -313,7 +381,7 @@ export function KeyQuotaUsageView({ result }: { result: KeyUsageResult }) {
 
   return (
     <section className="min-w-0 rounded-lg border p-4">
-      <h4 className="text-sm font-medium">{text.title}</h4>
+      <h3 className="text-sm font-medium">{text.title}</h3>
       {cycle ? (
         <>
           <p className="mt-1 text-xs text-muted-foreground">
@@ -399,7 +467,7 @@ export function KeyQuotaCyclesView({ result }: { result: KeyUsageCyclesResult })
 
   return (
     <section className="min-w-0 rounded-lg border p-4">
-      <h4 className="text-sm font-medium">{text.pastTitle}</h4>
+      <h3 className="text-sm font-medium">{text.pastTitle}</h3>
       {recordedAt === null ? (
         <p className="mt-1 text-xs text-muted-foreground">{text.notRecorded}</p>
       ) : null}
