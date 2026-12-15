@@ -1,5 +1,5 @@
 {
-  "source": "Credits per 1M tokens at Standard speed, from https://learn.chatgpt.com/docs/pricing as read on 2026-12-15. Only the ratios matter: they split a rise of the weekly percentage between keys that used the account in the same span. To change them, copy this file to key-quota-weights.json beside the database; it is read on every request.",
+  "source": "Credits per 1M tokens at Standard speed, from https://learn.chatgpt.com/docs/pricing as read on 2026-12-15. Only the ratios matter: they split a rise of the weekly percentage between keys that used the account in the same span. This file is compiled into the server. To change the values without a rebuild, put a file of the same name and format in the directory of the database; it is read on every request, and stored history is recalculated with it.",
   "fallback": { "input": 50, "cachedInput": 2.5, "output": 250 },
   "tiers": { "priority": 2.5 },
   "models": {
