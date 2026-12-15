@@ -1,11 +1,14 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import { MemoryRouter } from "react-router";
 import { I18nProvider } from "@lingui/react";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { i18n } from "../i18n";
+import { adminNavigation, adminPathId, adminPathLabel, adminRoutePath } from "../admin-routes";
 import {
   KeyQuotaCyclesView,
+  KeyQuotaPage,
   KeyQuotaUsageView,
   loadKeyUsage,
   loadKeyUsageCycles,
@@ -70,8 +73,8 @@ function render(result: KeyUsageResult) {
   );
 }
 
-async function loadAndRender(accountId: string, sampledAfter: unknown) {
-  const request = loadKeyUsage(accountId, sampledAfter);
+async function loadAndRender(accountId: string) {
+  const request = loadKeyUsage(accountId);
   expect(request).not.toBeNull();
   return render(await request!);
 }
@@ -80,13 +83,12 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-describe("Weekly quota by API key", () => {
-  it("does not fetch until the account has a fresh sample", () => {
+describe("Current cycle", () => {
+  it("does not fetch without an account", () => {
     const fetchMock = stubFetch(jsonResponse({ runningRequests: 0, cycle: null }));
 
-    expect(loadKeyUsage("account-1", null)).toBeNull();
-    expect(loadKeyUsage("account-1", undefined)).toBeNull();
-    expect(loadKeyUsage(undefined, { sampled: true })).toBeNull();
+    expect(loadKeyUsage(undefined)).toBeNull();
+    expect(loadKeyUsage("")).toBeNull();
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
@@ -95,14 +97,14 @@ describe("Weekly quota by API key", () => {
       jsonResponse({ accountId: "account/1", runningRequests: 0, cycle }),
     );
 
-    const markup = await loadAndRender("account/1", { sampled: true });
+    const markup = await loadAndRender("account/1");
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const [url, init] = fetchMock.mock.calls[0];
     expect(url).toBe("/admin/api/provider-accounts/account%2F1/codex/key-usage");
     expect(init?.headers).toEqual({ Authorization: "Bearer test-token" });
 
-    expect(markup).toContain("Weekly quota by API key");
+    expect(markup).toContain("Current cycle");
     expect(markup).toContain("Build server");
     expect(markup).toContain("3.9%");
     expect(markup).toContain("Deleted key 01234567");
@@ -115,7 +117,7 @@ describe("Weekly quota by API key", () => {
   it("explains when the account has no weekly samples yet", async () => {
     stubFetch(jsonResponse({ accountId: "account-1", runningRequests: 0, cycle: null }));
 
-    const markup = await loadAndRender("account-1", { sampled: true });
+    const markup = await loadAndRender("account-1");
 
     expect(markup).toContain("No weekly quota samples for this account yet.");
     expect(markup).not.toContain("<table");
@@ -124,7 +126,7 @@ describe("Weekly quota by API key", () => {
   it("reports a failed request with its status", async () => {
     stubFetch(new Response("unavailable", { status: 503, statusText: "Service Unavailable" }));
 
-    const markup = await loadAndRender("account-1", { sampled: true });
+    const markup = await loadAndRender("account-1");
 
     expect(markup).toContain("Could not load key usage");
     expect(markup).toContain("503 Service Unavailable");
@@ -219,19 +221,18 @@ function renderCycles(result: KeyUsageCyclesResult) {
   );
 }
 
-async function loadAndRenderCycles(accountId: string, sampledAfter: unknown) {
-  const request = loadKeyUsageCycles(accountId, sampledAfter);
+async function loadAndRenderCycles(accountId: string) {
+  const request = loadKeyUsageCycles(accountId);
   expect(request).not.toBeNull();
   return renderCycles(await request!);
 }
 
 describe("Past cycles", () => {
-  it("does not fetch until the account has a fresh sample", () => {
+  it("does not fetch without an account", () => {
     const fetchMock = stubFetch(jsonResponse({ accountId: "a", recordedAt: null, cycles: [] }));
 
-    expect(loadKeyUsageCycles("account-1", null)).toBeNull();
-    expect(loadKeyUsageCycles("account-1", undefined)).toBeNull();
-    expect(loadKeyUsageCycles(undefined, { sampled: true })).toBeNull();
+    expect(loadKeyUsageCycles(undefined)).toBeNull();
+    expect(loadKeyUsageCycles("")).toBeNull();
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
@@ -244,7 +245,7 @@ describe("Past cycles", () => {
       }),
     );
 
-    const markup = await loadAndRenderCycles("account/1", { sampled: true });
+    const markup = await loadAndRenderCycles("account/1");
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const [url, init] = fetchMock.mock.calls[0];
@@ -300,9 +301,65 @@ describe("Past cycles", () => {
   it("reports a failed request with its status", async () => {
     stubFetch(new Response("unavailable", { status: 503, statusText: "Service Unavailable" }));
 
-    const markup = await loadAndRenderCycles("account-1", { sampled: true });
+    const markup = await loadAndRenderCycles("account-1");
 
     expect(markup).toContain("Could not load past cycles");
     expect(markup).toContain("503 Service Unavailable");
+  });
+});
+
+describe("Key quota page", () => {
+  const codex = { id: "codex-1", name: "Team Codex", authMode: "codex-device-oauth" };
+  const second = { id: "codex-2", name: "Spare Codex", authMode: "codex-device-oauth" };
+  const other = { id: "gemini-1", name: "Gemini", authMode: "api-key" };
+
+  function renderPage(accounts: Array<typeof codex>, entry = "/key-quota") {
+    return renderToStaticMarkup(
+      createElement(
+        MemoryRouter,
+        { initialEntries: [entry] },
+        createElement(I18nProvider, { i18n }, createElement(KeyQuotaPage, { accounts })),
+      ),
+    );
+  }
+
+  it("has its own navigation entry, labelled in both languages without the catalogs", () => {
+    expect(adminRoutePath("key-quota")).toBe("/key-quota");
+    expect(adminPathId("/key-quota")).toBe("key-quota");
+    expect(adminNavigation.some((item) => item.id === "key-quota")).toBe(true);
+    const locale = i18n.locale;
+    try {
+      i18n.activate("en");
+      expect(adminPathLabel("/key-quota")).toBe("Key Quota");
+      i18n.activate("zh");
+      expect(adminPathLabel("/key-quota")).toBe("Key 额度");
+      // The catalog's own entries are still there.
+      expect(adminPathLabel("/analytics")).not.toBe("Metrics");
+    } finally {
+      i18n.activate(locale);
+    }
+  });
+
+  it("says so when there is no Codex subscription account", () => {
+    const fetchMock = stubFetch(jsonResponse({}));
+    const markup = renderPage([other]);
+
+    expect(markup).toContain("No Codex subscription account yet.");
+    expect(markup).not.toContain("Refresh");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("names the only Codex account and offers a choice once there are several", () => {
+    stubFetch(jsonResponse({}));
+    const single = renderPage([other, codex]);
+    expect(single).toContain("Team Codex");
+    expect(single).toContain("Refresh");
+    expect(single).toContain("Loading…");
+    expect(single).not.toContain('aria-label="Account"');
+
+    const several = renderPage([codex, other, second], "/key-quota?account=codex-2");
+    // The chooser shows its value only once mounted, so only its presence is checked.
+    expect(several).toContain('aria-label="Account"');
+    expect(several).not.toContain("Gemini");
   });
 });
