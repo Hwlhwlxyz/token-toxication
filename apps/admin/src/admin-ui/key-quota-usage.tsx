@@ -53,7 +53,7 @@ type KeyUsageResponse = {
   cycle: CycleUsage | null;
 };
 
-type TokenCounts = {
+export type TokenCounts = {
   points: number;
   requests: number;
   uncachedInputTokens: number;
@@ -61,19 +61,19 @@ type TokenCounts = {
   outputTokens: number;
 };
 
-type StoredModelUsage = TokenCounts & {
+export type StoredModelUsage = TokenCounts & {
   model: string;
   /** "" when the requests had no service tier. */
   serviceTier: string;
 };
 
-type StoredKeyUsage = TokenCounts & {
+export type StoredKeyUsage = TokenCounts & {
   apiKeyId: string;
   name: string | null;
   models: StoredModelUsage[];
 };
 
-type StoredCycle = {
+export type StoredCycle = {
   /** Unique id of the cycle. */
   firstSampleAt: string;
   /** false while the cycle is still in progress. */
@@ -87,9 +87,27 @@ type StoredCycle = {
   externalPoints: number;
   pendingPoints: number;
   keys: StoredKeyUsage[];
+  /** Use by model from the spans where only that model ran; see key-token-usage.tsx. */
+  modelRates?: StoredModelRate[];
 };
 
-type KeyUsageCyclesResponse = {
+export type StoredModelRate = {
+  model: string;
+  /** "" when the requests had no service tier. */
+  serviceTier: string;
+  /** Settled spans where only this model and tier ran, with or without a rise. */
+  spans: number;
+  /** How far the weekly percentage rose over those spans. */
+  points: number;
+  requests: number;
+  uncachedInputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  /** Estimated cost at the weights file's prices: credits with the built-in file. */
+  cost: number;
+};
+
+export type KeyUsageCyclesResponse = {
   accountId: string;
   /** null until the server's recorder has run since it started. */
   recordedAt: string | null;
@@ -258,18 +276,56 @@ export function loadKeyUsageCycles(
   );
 }
 
-type AccountOption = { id: string; name: string; authMode: string };
+export type AccountOption = { id: string; name: string; authMode: string };
+
+/** The Codex subscription accounts, and the one `?account=` names or else the first. */
+export function useCodexAccount(accounts: readonly AccountOption[]) {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const options = accounts.filter((account) => isCodexSubscriptionAuth(account.authMode));
+  const requested = searchParams.get("account");
+  const account = options.find((option) => option.id === requested) ?? options[0];
+  return { options, account, choose: (id: string) => setSearchParams({ account: id }) };
+}
+
+/** A chooser among several accounts, or the only account's name. */
+export function CodexAccountSelect({
+  options,
+  account,
+  label,
+  onChoose,
+}: {
+  options: readonly AccountOption[];
+  account: AccountOption;
+  label: string;
+  onChoose: (id: string) => void;
+}) {
+  if (options.length <= 1) {
+    return <span className="max-w-64 truncate text-sm text-muted-foreground">{account.name}</span>;
+  }
+  return (
+    <Select value={account.id} onValueChange={onChoose}>
+      <SelectTrigger aria-label={label}>
+        <SelectValue />
+      </SelectTrigger>
+      <SelectContent>
+        <SelectGroup>
+          {options.map((option) => (
+            <SelectItem key={option.id} value={option.id}>
+              {option.name}
+            </SelectItem>
+          ))}
+        </SelectGroup>
+      </SelectContent>
+    </Select>
+  );
+}
 
 /** The page: one Codex subscription account at a time, chosen with `?account=`. */
 export function KeyQuotaPage({ accounts }: { accounts: readonly AccountOption[] }) {
   const { i18n } = useLingui();
   const text: Copy = i18n.locale === "zh" ? copy.zh : copy.en;
-  const [searchParams, setSearchParams] = useSearchParams();
   const [refreshes, setRefreshes] = useState(0);
-
-  const options = accounts.filter((account) => isCodexSubscriptionAuth(account.authMode));
-  const requested = searchParams.get("account");
-  const account = options.find((option) => option.id === requested) ?? options[0];
+  const { options, account, choose } = useCodexAccount(accounts);
   const accountId = account?.id;
 
   // Remember which account a result belongs to, so another account's is never shown.
@@ -317,26 +373,12 @@ export function KeyQuotaPage({ accounts }: { accounts: readonly AccountOption[] 
         </div>
         {account ? (
           <div className="flex items-center gap-2">
-            {options.length > 1 ? (
-              <Select value={account.id} onValueChange={(id) => setSearchParams({ account: id })}>
-                <SelectTrigger aria-label={text.account}>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectGroup>
-                    {options.map((option) => (
-                      <SelectItem key={option.id} value={option.id}>
-                        {option.name}
-                      </SelectItem>
-                    ))}
-                  </SelectGroup>
-                </SelectContent>
-              </Select>
-            ) : (
-              <span className="max-w-64 truncate text-sm text-muted-foreground">
-                {account.name}
-              </span>
-            )}
+            <CodexAccountSelect
+              options={options}
+              account={account}
+              label={text.account}
+              onChoose={choose}
+            />
             <Button
               variant="outline"
               onClick={() => setRefreshes((count) => count + 1)}

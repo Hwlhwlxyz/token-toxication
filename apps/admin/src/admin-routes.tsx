@@ -3,7 +3,7 @@ import { msg } from "@lingui/core/macro";
 import { generatePath, matchRoutes, Route, Routes, type RouteObject } from "react-router";
 
 import { i18n } from "./i18n";
-import { keyQuotaRoute } from "./admin-ui/key-quota-route";
+import { forkNavigation, forkRoutes } from "./admin-ui/key-quota-route";
 
 const adminRouteMetadata = [
   { id: "overview", path: "/", label: msg`Overview` },
@@ -12,7 +12,7 @@ const adminRouteMetadata = [
   { id: "key-detail", path: "/keys/:keyId", label: msg`API Key` },
   { id: "accounts", path: "/accounts", label: msg`Provider Accounts` },
   { id: "account-detail", path: "/accounts/:accountId", label: msg`Provider Account` },
-  keyQuotaRoute,
+  ...forkRoutes,
   { id: "models", path: "/models", label: msg`Model Catalog` },
   { id: "model-detail", path: "/models/:modelId", label: msg`Catalog Model` },
   { id: "route-detail", path: "/routes/:routeId", label: msg`Provider Model Route` },
@@ -42,7 +42,7 @@ export const adminNavigation: ReadonlyArray<{
   { id: "metrics", activeIds: ["metrics"] },
   { id: "keys", activeIds: ["keys", "key-detail"] },
   { id: "accounts", activeIds: ["accounts", "account-detail"] },
-  { id: "key-quota", activeIds: ["key-quota"] },
+  ...forkNavigation,
   { id: "models", activeIds: ["models", "model-detail", "route-detail"] },
   { id: "setup", activeIds: ["setup"] },
   { id: "logs", activeIds: ["logs", "log-detail"] },
