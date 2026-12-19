@@ -83,6 +83,7 @@ pub fn app(state: AppState, static_dir: PathBuf) -> Router {
             "/provider-accounts/quota",
             axum::routing::get(provider_account_quota::list_provider_account_quota),
         )
+        .merge(api_key_quota_usage::public_routes())
         .route("/openapi.json", axum::routing::get(openapi::openapi_json))
         .route(
             "/oauth-callback",

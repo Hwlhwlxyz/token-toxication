@@ -32,6 +32,11 @@
 //! Use of the account outside this relay is only visible in spans without
 //! attempts. When it overlaps relay use, the keys in that span are charged for
 //! it: upstream reports one total, so the two cannot be told apart here.
+//!
+//! Besides the admin endpoints, `GET /key-usage` ([`public_routes`]) lets any
+//! active relay API key read the stored cycles of every Codex subscription
+//! account, other keys included, for a separate page that relay users sign in
+//! to with their own key.
 
 mod recorder;
 mod weights;
@@ -39,8 +44,10 @@ mod weights;
 use std::collections::{BTreeMap, BTreeSet};
 
 use axum::{
-    Json,
+    Json, Router,
     extract::{Path, State},
+    http::HeaderMap,
+    routing::get,
 };
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::{Connection, params};
@@ -48,7 +55,10 @@ use serde::Serialize;
 
 pub use self::recorder::spawn;
 use self::weights::Weights;
-use crate::{AppState, codex_subscription::is_codex_subscription_auth, db::Db, error::AppError};
+use crate::{
+    AppState, codex_subscription::is_codex_subscription_auth, db::Db, error::AppError,
+    relay_attempt::authenticate_relay_api_key,
+};
 
 const WEEK_SECONDS: i64 = 604_800;
 /// `reset_at` is recomputed per sample and drifts by a few seconds; same rule
@@ -194,6 +204,36 @@ pub struct CodexKeyUsageCyclesResponse {
 
 /// The most stored cycles one response lists.
 const CYCLES_LISTED: u32 = 60;
+
+/// What `GET /key-usage` returns to a relay API key.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayKeyUsageResponse {
+    /// The key that asked.
+    pub me: RelayKeyIdentity,
+    /// When the recorder last completed a pass; `None` if it has not run
+    /// since the server started.
+    pub recorded_at: Option<DateTime<Utc>>,
+    /// Every active Codex subscription account, newest first.
+    pub accounts: Vec<AccountCycles>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayKeyIdentity {
+    pub id: String,
+    pub name: String,
+}
+
+/// An account's stored cycles, as the admin cycles endpoint lists them.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountCycles {
+    pub id: String,
+    pub name: String,
+    /// Newest first.
+    pub cycles: Vec<RecordedCycle>,
+}
 
 /// What one key sent on one model and service tier within a span.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -882,18 +922,14 @@ pub async fn get_codex_key_usage(
     }))
 }
 
-/// `GET /admin/api/provider-accounts/{id}/codex/key-usage/cycles`
-///
-/// The cycles the recorder has stored for the account, summarized with the
-/// weights now in force.
-pub async fn get_codex_key_usage_cycles(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> Result<Json<CodexKeyUsageCyclesResponse>, AppError> {
-    require_codex_subscription(&state, &id).await?;
-    state.db.ensure_key_quota_tables().await?;
-    let (account_id, directory) = (id.clone(), weights_dir(&state).to_owned());
-    let mut cycles: Vec<RecordedCycle> = state
+/// The cycles the recorder has stored for the account, newest first,
+/// summarized with the weights now in force. Keys are not named yet.
+async fn recorded_cycles(
+    state: &AppState,
+    account_id: &str,
+) -> Result<Vec<RecordedCycle>, AppError> {
+    let (account_id, directory) = (account_id.to_owned(), weights_dir(state).to_owned());
+    state
         .db
         .analytics
         .read(move |conn| {
@@ -909,13 +945,73 @@ pub async fn get_codex_key_usage_cycles(
                 })
                 .collect())
         })
-        .await?;
+        .await
+}
+
+/// `GET /admin/api/provider-accounts/{id}/codex/key-usage/cycles`
+///
+/// The cycles the recorder has stored for the account, summarized with the
+/// weights now in force.
+pub async fn get_codex_key_usage_cycles(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<CodexKeyUsageCyclesResponse>, AppError> {
+    require_codex_subscription(&state, &id).await?;
+    state.db.ensure_key_quota_tables().await?;
+    let mut cycles = recorded_cycles(&state, &id).await?;
     let keys = cycles.iter_mut().flat_map(|cycle| &mut cycle.usage.keys);
     name_keys(&state, keys).await?;
     Ok(Json(CodexKeyUsageCyclesResponse {
         account_id: id,
         recorded_at: recorder::last_pass_at(),
         cycles,
+    }))
+}
+
+/// Routes for relay API keys rather than the admin. `lib.rs` merges them
+/// into the app beside `/provider-accounts/quota`.
+pub fn public_routes() -> Router<AppState> {
+    Router::new().route("/key-usage", get(get_key_usage))
+}
+
+/// `GET /key-usage`
+///
+/// Any active relay API key may read every active Codex subscription
+/// account's stored cycles, other keys' use included. Reads local data only;
+/// it never queries upstream. The key comes in a header only, never `?key=`,
+/// so it stays out of access logs.
+pub async fn get_key_usage(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<RelayKeyUsageResponse>, AppError> {
+    let key = authenticate_relay_api_key(&state, &headers, None).await?;
+    state.db.ensure_key_quota_tables().await?;
+    let mut accounts = Vec::new();
+    for account in state.db.list_provider_accounts().await? {
+        if !account.is_active || !is_codex_subscription_auth(&account.auth_mode) {
+            continue;
+        }
+        // One account at a time: the analytics reader serves one query at a
+        // time and turns away callers that wait too long.
+        let cycles = recorded_cycles(&state, &account.id).await?;
+        accounts.push(AccountCycles {
+            id: account.id,
+            name: account.name,
+            cycles,
+        });
+    }
+    let keys = accounts
+        .iter_mut()
+        .flat_map(|account| &mut account.cycles)
+        .flat_map(|cycle| &mut cycle.usage.keys);
+    name_keys(&state, keys).await?;
+    Ok(Json(RelayKeyUsageResponse {
+        me: RelayKeyIdentity {
+            id: key.view.id,
+            name: key.view.name,
+        },
+        recorded_at: recorder::last_pass_at(),
+        accounts,
     }))
 }
 

@@ -1089,3 +1089,240 @@ fn model_rates_leave_out_spans_after_the_quota_is_used_up() {
         .collect();
     assert_eq!(found, [(1, 100.0, 1000)]);
 }
+
+/// A state for serving the whole app in tests. Its config comes from the
+/// command-line defaults, so a new upstream setting does not break it.
+fn relay_test_state(db: Db) -> AppState {
+    use std::{sync::Arc, time::Duration as StdDuration};
+
+    #[derive(clap::Parser)]
+    struct Cli {
+        #[command(flatten)]
+        config: crate::config::Config,
+    }
+    let config = <Cli as clap::Parser>::try_parse_from([
+        "server",
+        "--database-path",
+        "no-such-directory/token-toxication.sqlite3",
+        "--api-key-prefix",
+        "tokentoxication-",
+    ])
+    .expect("parse config")
+    .config;
+    let client = || {
+        aioduct::TokioClient::builder()
+            .tls(aioduct::tls::RustlsConnector::with_webpki_roots())
+            .user_agent("token-toxication-test")
+            .timeout(StdDuration::from_secs(5))
+            .build()
+            .expect("build HTTP client")
+    };
+    AppState {
+        config: Arc::new(config),
+        db,
+        http: client(),
+        gemini_http: client(),
+        websocket_http: crate::websocket_transport::build_client(
+            StdDuration::from_secs(3),
+            StdDuration::from_secs(1),
+            StdDuration::from_secs(60),
+        )
+        .expect("build websocket client"),
+        antigravity_oauth: Default::default(),
+        codex_device_oauth: Default::default(),
+        codex_catalog_cache: Default::default(),
+        codex_client_version: Default::default(),
+        relay_metrics: Default::default(),
+        account_concurrency: Default::default(),
+        relay_stream_idle_timeout: StdDuration::from_secs(5),
+        relay_stream_max_duration: StdDuration::from_secs(900),
+        shutdown: crate::server::ShutdownSignal::for_test(),
+        started_at: Utc::now(),
+    }
+}
+
+async fn create_key(
+    db: &Db,
+    name: &str,
+    secret: &str,
+    expires_at: Option<DateTime<Utc>>,
+) -> String {
+    let request = crate::models::CreateApiKeyRequest {
+        name: name.into(),
+        description: String::new(),
+        permissions: Vec::new(),
+        rate_limit_per_minute: 0,
+        concurrency_limit: 0,
+        daily_cost_limit: 0.0,
+        expires_at,
+    };
+    db.create_api_key(request, secret)
+        .await
+        .expect("create API key")
+        .id
+}
+
+async fn create_account(db: &Db, name: &str, auth_mode: &str, is_active: bool) -> String {
+    let request = crate::models::CreateProviderAccountRequest {
+        name: name.into(),
+        provider: "openai".into(),
+        base_url: "https://example.test".into(),
+        auth_mode: auth_mode.into(),
+        wire_api: String::new(),
+        api_key: "upstream-secret".into(),
+        is_active,
+        max_running_requests: 0,
+    };
+    db.create_provider_account(request)
+        .await
+        .expect("create provider account")
+        .id
+}
+
+#[tokio::test]
+async fn any_active_relay_key_reads_every_codex_accounts_cycles_through_the_app() {
+    let db = Db::open(Path::new(":memory:")).await.expect("open db");
+    db.ensure_key_quota_tables().await.expect("create tables");
+    let laptop = create_key(&db, "Laptop", "tokentoxication-laptop", None).await;
+    let server = create_key(&db, "Server", "tokentoxication-server", None).await;
+    create_key(
+        &db,
+        "Expired",
+        "tokentoxication-expired",
+        Some(Utc::now() - chrono::Duration::hours(1)),
+    )
+    .await;
+    let disabled = create_key(&db, "Disabled", "tokentoxication-disabled", None).await;
+    db.update_api_key(
+        &disabled,
+        crate::models::UpdateApiKeyRequest {
+            name: None,
+            description: None,
+            is_active: Some(false),
+            permissions: None,
+            rate_limit_per_minute: None,
+            concurrency_limit: None,
+            daily_cost_limit: None,
+            expires_at: None,
+        },
+    )
+    .await
+    .expect("disable key");
+
+    let codex = create_account(&db, "Team Codex", "codex-device-oauth", true).await;
+    let retired = create_account(&db, "Retired Codex", "codex-device-oauth", false).await;
+    create_account(&db, "Plain API", "api-key", true).await;
+    let found = cycles(
+        &two_cycles(),
+        &[
+            attempt_on("gpt-6-sol", None, &laptop, 100, 200, (1000, 0, 0)),
+            attempt_on("gpt-6-sol", None, &server, 120, 180, (3000, 500, 20)),
+            attempt_on("gpt-6-sol", None, &server, 1000, 1100, (100, 0, 0)),
+        ],
+        None,
+        false,
+    );
+    assert_eq!(found.len(), 2);
+    for (account, cycle) in [&codex, &retired]
+        .into_iter()
+        .flat_map(|account| found.iter().map(move |cycle| (account, cycle)))
+    {
+        db.store_key_quota_cycle(account, cycle, false, at(2000))
+            .await
+            .expect("store cycle");
+    }
+
+    let state = relay_test_state(db);
+    let admin_view = get_codex_key_usage_cycles(State(state.clone()), Path(codex.clone()))
+        .await
+        .expect("admin cycles")
+        .0;
+    // The whole app, not `public_routes()` alone, so losing the line in
+    // `lib.rs` fails here: the request would reach the page fallback.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let address = listener.local_addr().expect("address");
+    let served = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            crate::app(state, std::path::PathBuf::from("missing-admin-assets")),
+        )
+        .await
+        .expect("serve");
+    });
+    let endpoint = format!("http://{address}/key-usage");
+    let http = aioduct::TokioClient::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .expect("build client");
+
+    let missing = http
+        .get(&endpoint)
+        .expect("build request")
+        .send()
+        .await
+        .expect("send request");
+    assert_eq!(missing.status(), axum::http::StatusCode::UNAUTHORIZED);
+    // A key in the URL would land in access logs, so it is not accepted.
+    let in_url = http
+        .get(&format!("{endpoint}?key=tokentoxication-laptop"))
+        .expect("build request")
+        .send()
+        .await
+        .expect("send request");
+    assert_eq!(in_url.status(), axum::http::StatusCode::UNAUTHORIZED);
+    for secret in [
+        "tokentoxication-unknown",
+        "tokentoxication-expired",
+        "tokentoxication-disabled",
+        "other-prefix-laptop",
+    ] {
+        let refused = http
+            .get(&endpoint)
+            .expect("build request")
+            .bearer_auth(secret)
+            .send()
+            .await
+            .expect("send request");
+        assert_eq!(
+            refused.status(),
+            axum::http::StatusCode::UNAUTHORIZED,
+            "{secret}"
+        );
+    }
+
+    let response = http
+        .get(&endpoint)
+        .expect("build request")
+        .bearer_auth("tokentoxication-laptop")
+        .send()
+        .await
+        .expect("send request");
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&response.bytes().await.expect("body")).expect("JSON body");
+    served.abort();
+
+    assert_eq!(body["me"], json!({"id": laptop, "name": "Laptop"}));
+    assert!(body.get("recordedAt").is_some());
+    // Only active Codex subscription accounts.
+    let accounts = body["accounts"].as_array().expect("accounts");
+    assert_eq!(accounts.len(), 1, "{body}");
+    assert_eq!(accounts[0]["id"], json!(codex));
+    assert_eq!(accounts[0]["name"], "Team Codex");
+    // The same cycles as the admin endpoint, other keys named too. Both go
+    // through JSON text: parsing it back can move the last digit of a float.
+    let admin_cycles: serde_json::Value =
+        serde_json::from_str(&serde_json::to_string(&admin_view.cycles).expect("admin JSON"))
+            .expect("parse admin JSON");
+    assert_eq!(accounts[0]["cycles"], admin_cycles);
+    let names: BTreeSet<&str> = accounts[0]["cycles"]
+        .as_array()
+        .expect("cycles")
+        .iter()
+        .flat_map(|cycle| cycle["keys"].as_array().expect("keys"))
+        .filter_map(|key| key["name"].as_str())
+        .collect();
+    assert_eq!(names, BTreeSet::from(["Laptop", "Server"]));
+}
