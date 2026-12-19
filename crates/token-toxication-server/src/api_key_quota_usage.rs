@@ -151,6 +151,34 @@ pub struct RecordedCycle {
     pub closed: bool,
     #[serde(flatten)]
     pub usage: CycleUsage,
+    /// What each model and service tier used on its own; see [`model_rates`].
+    pub model_rates: Vec<ModelRate>,
+}
+
+/// How far the weekly percentage rose while one model and service tier was the
+/// only one that ran, and what was sent meanwhile. Summed over cycles, it
+/// estimates how many tokens of that model one percentage point buys. Unlike
+/// [`ModelUsage::points`], no weights go into `points`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelRate {
+    pub model: String,
+    /// As logged; empty when the attempts named none.
+    pub service_tier: String,
+    /// Settled spans in which only this model and tier ran, with or without a
+    /// rise: upstream percentages are whole numbers, so spans without one
+    /// carry use that the next rise pays for.
+    pub spans: u64,
+    /// Percentage points the account's weekly usage rose over those spans.
+    pub points: f64,
+    /// Attempts the upstream accepted in those spans.
+    pub requests: u64,
+    pub uncached_input_tokens: u64,
+    pub cached_input_tokens: u64,
+    pub output_tokens: u64,
+    /// The tokens' estimated cost with the weights now in force, per million
+    /// tokens of the weights file's rates: credits with the built-in file.
+    pub cost: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -564,6 +592,58 @@ pub(crate) fn summarize(cycle: &Cycle, weights: &Weights) -> CycleUsage {
     usage
 }
 
+/// The cycle's use by model and service tier, from the settled spans in which
+/// the attempts that ran were all on one model and tier; largest `points`
+/// first. Spans with several models, provisional spans and spans where
+/// nothing ran are left out, so the figures are a sample, not the cycle's
+/// total. So are spans once the percentage has reached 100: it cannot rise
+/// further, and their tokens would look free.
+pub(crate) fn model_rates(cycle: &Cycle, weights: &Weights) -> Vec<ModelRate> {
+    let mut rates = BTreeMap::<(&str, &str), ModelRate>::new();
+    let mut reached = 0.0;
+    for span in &cycle.spans {
+        let capped = reached >= 100.0;
+        reached += span.rise;
+        if span.provisional || capped {
+            continue;
+        }
+        let mut ran = span.parts.iter().filter(|part| part.ran > 0);
+        let Some(first) = ran.next() else {
+            continue;
+        };
+        let only = (first.model.as_str(), first.tier.as_str());
+        if ran.any(|part| (part.model.as_str(), part.tier.as_str()) != only) {
+            continue;
+        }
+        let rate = rates.entry(only).or_default();
+        rate.spans += 1;
+        rate.points += span.rise;
+        for part in span.parts.iter().filter(|part| part.ran > 0) {
+            let tokens = (
+                part.uncached_input_tokens,
+                part.cached_input_tokens,
+                part.output_tokens,
+            );
+            let tier = (!part.tier.is_empty()).then_some(part.tier.as_str());
+            rate.requests += part.ran;
+            rate.uncached_input_tokens += tokens.0;
+            rate.cached_input_tokens += tokens.1;
+            rate.output_tokens += tokens.2;
+            rate.cost += weights.cost(&part.model, tier, tokens) / 1_000_000.0;
+        }
+    }
+    let mut rates: Vec<ModelRate> = rates
+        .into_iter()
+        .map(|((model, tier), rate)| ModelRate {
+            model: model.to_owned(),
+            service_tier: tier.to_owned(),
+            ..rate
+        })
+        .collect();
+    rates.sort_by(|left, right| right.points.total_cmp(&left.points));
+    rates
+}
+
 /// Merged time spans during which a sample cannot be trusted: an attempt was
 /// running, or finished less than `SETTLE_SECONDS` ago. Sorted and disjoint.
 fn busy_spans(
@@ -825,6 +905,7 @@ pub async fn get_codex_key_usage_cycles(
                     first_sample_at: cycle.first_sample_at,
                     closed,
                     usage: summarize(&cycle, &weights),
+                    model_rates: model_rates(&cycle, &weights),
                 })
                 .collect())
         })

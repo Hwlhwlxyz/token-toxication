@@ -989,3 +989,103 @@ fn spans_without_a_rise_are_kept_as_one_and_change_nothing_in_the_result() {
         Some((3, 220))
     );
 }
+
+#[test]
+fn model_rates_count_only_settled_spans_where_one_model_and_tier_ran() {
+    let mut failed = attempt_on("gpt-6-astra", None, "b", 1000, 1100, (0, 0, 0));
+    failed.ran = false;
+    let samples = [
+        sample(0, 0.0),
+        sample(300, 2.0),
+        sample(600, 5.0),
+        sample(900, 5.0),
+        sample(1200, 6.0),
+        sample(1500, 7.0),
+        // Taken while a request runs, and the latest: provisional.
+        sample(2000, 9.0),
+    ];
+    let attempts = [
+        attempt_on("gpt-6.1-sol", None, "a", 100, 200, (1_000_000, 0, 0)),
+        // Two models in one span: left out.
+        attempt_on("gpt-6.1-sol", None, "b", 400, 500, (7, 0, 0)),
+        attempt_on("gpt-6-astra", None, "a", 410, 490, (7, 0, 0)),
+        // No rise, but the tokens still count against the model.
+        attempt_on("gpt-6.1-sol", None, "a", 700, 800, (0, 0, 1000)),
+        // A failed attempt on another model does not make the span mixed.
+        attempt_on("gpt-6.1-sol", None, "b", 1000, 1100, (0, 500, 0)),
+        failed,
+        attempt_on("gpt-6.1-sol", None, "a", 1850, 2100, (9, 0, 0)),
+    ];
+    let cycle = cycles(&samples, &attempts, None, false).remove(0);
+    let rates = model_rates(&cycle, &Weights::built_in());
+    assert_eq!(rates.len(), 1, "{rates:?}");
+    let sol = &rates[0];
+    assert_eq!(
+        (
+            sol.model.as_str(),
+            sol.service_tier.as_str(),
+            sol.spans,
+            sol.requests
+        ),
+        ("gpt-6.1-sol", "", 3, 3)
+    );
+    // 2 + 0 + 1; the external rise and the provisional span are left out.
+    assert!(close(sol.points, 3.0));
+    assert_eq!(
+        (
+            sol.uncached_input_tokens,
+            sol.cached_input_tokens,
+            sol.output_tokens
+        ),
+        (1_000_000, 500, 1000)
+    );
+    // 50 + 0.0005 * 2.5 + 0.001 * 250 credits.
+    assert!(close(sol.cost, 50.25125), "{}", sol.cost);
+}
+
+#[test]
+fn model_rates_keep_service_tiers_apart_and_price_them_with_their_multiplier() {
+    let samples = [sample(0, 0.0), sample(300, 4.0), sample(600, 5.0)];
+    let attempts = [
+        attempt_on(
+            "gpt-6.1-sol",
+            Some("priority"),
+            "a",
+            100,
+            200,
+            (1_000_000, 0, 0),
+        ),
+        attempt_on("gpt-6.1-sol", None, "a", 400, 500, (1_000_000, 0, 0)),
+    ];
+    let cycle = cycles(&samples, &attempts, None, false).remove(0);
+    let rates = model_rates(&cycle, &Weights::built_in());
+    let found: Vec<_> = rates
+        .iter()
+        .map(|rate| (rate.service_tier.as_str(), rate.points, rate.cost))
+        .collect();
+    // The shared priority multiplier is 2.5; largest points first.
+    assert_eq!(found, [("priority", 4.0, 125.0), ("", 1.0, 50.0)]);
+}
+
+#[test]
+fn model_rates_leave_out_spans_after_the_quota_is_used_up() {
+    let samples = [
+        sample(0, 0.0),
+        sample(300, 100.0),
+        sample(600, 100.0),
+        sample(900, 100.0),
+    ];
+    let attempts = [
+        attempt_on("gpt-6.1-sol", None, "a", 100, 200, (1000, 0, 0)),
+        // At 100% the percentage cannot rise: these tokens are not counted.
+        attempt_on("gpt-6.1-sol", None, "a", 400, 500, (5000, 0, 0)),
+        attempt_on("gpt-6.1-sol", None, "a", 700, 800, (7000, 0, 0)),
+    ];
+    let cycle = cycles(&samples, &attempts, None, false).remove(0);
+    let rates = model_rates(&cycle, &Weights::built_in());
+    let found: Vec<_> = rates
+        .iter()
+        .map(|rate| (rate.spans, rate.points, rate.uncached_input_tokens))
+        .collect();
+    assert_eq!(found, [(1, 100.0, 1000)]);
+}
