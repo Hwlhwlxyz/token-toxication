@@ -6,6 +6,8 @@ import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { i18n } from "../i18n";
 import { adminNavigation, adminPathId, adminPathLabel, adminRoutePath } from "../admin-routes";
+import { ForkNavigation } from "./fork-pages";
+import { forkNavigation } from "./key-quota-route";
 import {
   KeyQuotaCyclesView,
   KeyQuotaPage,
@@ -326,7 +328,9 @@ describe("Key quota page", () => {
   it("has its own navigation entry, labelled in both languages without the catalogs", () => {
     expect(adminRoutePath("key-quota")).toBe("/key-quota");
     expect(adminPathId("/key-quota")).toBe("key-quota");
-    expect(adminNavigation.some((item) => item.id === "key-quota")).toBe(true);
+    // A fork entry, kept out of upstream's list: see the sidebar test below.
+    expect(forkNavigation.some((item) => item.id === "key-quota")).toBe(true);
+    expect(adminNavigation.some((item) => item.id === "key-quota")).toBe(false);
     const locale = i18n.locale;
     try {
       i18n.activate("en");
@@ -338,6 +342,32 @@ describe("Key quota page", () => {
     } finally {
       i18n.activate(locale);
     }
+  });
+
+  it("puts the fork's sidebar entries after a separator, marking the current page", () => {
+    const sidebar = (entry: string) =>
+      renderToStaticMarkup(
+        createElement(
+          MemoryRouter,
+          { initialEntries: [entry] },
+          createElement(I18nProvider, { i18n }, createElement(ForkNavigation)),
+        ),
+      );
+    const markup = sidebar("/key-quota");
+
+    // The separator comes first, then the entries in order.
+    const separator = markup.indexOf('data-slot="separator"');
+    const quota = markup.indexOf('href="/key-quota"');
+    const tokens = markup.indexOf('href="/key-tokens"');
+    expect(separator).toBeGreaterThanOrEqual(0);
+    expect(separator).toBeLessThan(quota);
+    expect(quota).toBeLessThan(tokens);
+    // Only the entry of the page shown is highlighted.
+    const entry = (href: string, html: string) =>
+      html.slice(html.lastIndexOf("<a", html.indexOf(href)), html.indexOf(href));
+    expect(entry('href="/key-quota"', markup)).toContain("bg-secondary");
+    expect(entry('href="/key-tokens"', markup)).not.toContain("bg-secondary");
+    expect(entry('href="/key-quota"', sidebar("/keys"))).not.toContain("bg-secondary");
   });
 
   it("says so when there is no Codex subscription account", () => {

@@ -25,7 +25,7 @@ export const forkRoutes = [
 
 export type ForkRouteId = (typeof forkRoutes)[number]["id"];
 
-/** Sidebar entries, placed after Provider Accounts. */
+/** Sidebar entries, below all of upstream's behind a separator; see ForkNavigation. */
 export const forkNavigation = [
   { id: "key-quota", activeIds: ["key-quota"] },
   { id: "key-tokens", activeIds: ["key-tokens"] },

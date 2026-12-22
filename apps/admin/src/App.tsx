@@ -60,7 +60,7 @@ import {
   GeminiAccountDialog,
 } from "./admin-ui/accounts";
 import { ApiKeyDetailView, ApiKeysView, CreateKeySheet } from "./admin-ui/api-keys";
-import { forkIcons, forkPages } from "./admin-ui/fork-pages";
+import { ForkNavigation, forkIcons, forkPages } from "./admin-ui/fork-pages";
 import { Overview } from "./admin-ui/dashboard";
 import { RequestLogDetailView, RequestLogsView } from "./admin-ui/logs";
 import {
@@ -276,6 +276,7 @@ function App() {
                     </NavLink>
                   );
                 })}
+                <ForkNavigation />
               </nav>
             </div>
           </aside>

@@ -5,7 +5,8 @@ import { I18nProvider } from "@lingui/react";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import { i18n } from "../i18n";
-import { adminNavigation, adminPathId, adminPathLabel, adminRoutePath } from "../admin-routes";
+import { adminPathId, adminPathLabel, adminRoutePath } from "../admin-routes";
+import { forkNavigation } from "./key-quota-route";
 import type { KeyUsageCyclesResult, StoredCycle } from "./key-quota-usage";
 import { KeyTokenPage, KeyTokenUsageView, sumModelRates } from "./key-token-usage";
 
@@ -215,7 +216,7 @@ describe("Token usage page", () => {
   it("has its own navigation entry after Key Quota, labelled in both languages", () => {
     expect(adminRoutePath("key-tokens")).toBe("/key-tokens");
     expect(adminPathId("/key-tokens")).toBe("key-tokens");
-    const ids = adminNavigation.map((item) => item.id);
+    const ids: string[] = forkNavigation.map((item) => item.id);
     expect(ids.indexOf("key-tokens")).toBe(ids.indexOf("key-quota") + 1);
     const locale = i18n.locale;
     try {

@@ -3,7 +3,7 @@ import { msg } from "@lingui/core/macro";
 import { generatePath, matchRoutes, Route, Routes, type RouteObject } from "react-router";
 
 import { i18n } from "./i18n";
-import { forkNavigation, forkRoutes } from "./admin-ui/key-quota-route";
+import { forkRoutes } from "./admin-ui/key-quota-route";
 
 const adminRouteMetadata = [
   { id: "overview", path: "/", label: msg`Overview` },
@@ -42,7 +42,6 @@ export const adminNavigation: ReadonlyArray<{
   { id: "metrics", activeIds: ["metrics"] },
   { id: "keys", activeIds: ["keys", "key-detail"] },
   { id: "accounts", activeIds: ["accounts", "account-detail"] },
-  ...forkNavigation,
   { id: "models", activeIds: ["models", "model-detail", "route-detail"] },
   { id: "setup", activeIds: ["setup"] },
   { id: "logs", activeIds: ["logs", "log-detail"] },
