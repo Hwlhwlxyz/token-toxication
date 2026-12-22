@@ -427,6 +427,15 @@ impl AuthenticatedRelayAttempt {
             .await?;
         candidates
             .retain(|candidate| !excluded_account_ids.contains(&candidate.account.account.id));
+        crate::api_key_quota_usage::caps::retain_allowed(
+            &self.state.db,
+            wire_api,
+            model,
+            &self.api_key_id,
+            &mut candidates,
+            excluded_account_ids,
+        )
+        .await?;
         let scope = RoutingScope {
             api_key_id: &self.api_key_id,
             public_model_id: model,

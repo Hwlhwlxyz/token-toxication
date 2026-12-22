@@ -37,7 +37,11 @@
 //! active relay API key read the stored cycles of every Codex subscription
 //! account, other keys included, for a separate page that relay users sign in
 //! to with their own key.
+//!
+//! [`caps`] uses the stored cycles to stop a key from using an account once
+//! the key's share there reaches a cap set by the admin.
 
+pub(crate) mod caps;
 mod recorder;
 mod weights;
 
@@ -53,6 +57,7 @@ use chrono::{DateTime, Duration, Utc};
 use rusqlite::{Connection, params};
 use serde::Serialize;
 
+pub use self::caps::admin_routes;
 pub use self::recorder::spawn;
 use self::weights::Weights;
 use crate::{
@@ -139,6 +144,11 @@ pub struct CycleUsage {
     pub observed_at: DateTime<Utc>,
     /// The account's used percentage in the latest sample.
     pub used_percent: f64,
+    /// The part of `used_percent` already used when the cycle began: zero
+    /// after a reset, more when quota came back part-way through a window.
+    /// It belongs to no key, so the keys, `external_points`, `pending_points`
+    /// and this add up to `used_percent`.
+    pub start_percent: f64,
     /// Sorted by `points`, largest first.
     pub keys: Vec<KeyUsage>,
     /// Points that rose while no relay attempt explains them.
@@ -285,6 +295,9 @@ pub(crate) struct Cycle {
     pub observed_at: DateTime<Utc>,
     /// The used percentage in that sample.
     pub used_percent: f64,
+    /// The used percentage when the cycle began: zero after a reset, more when
+    /// quota came back part-way through a window. No span accounts for it.
+    pub start_percent: f64,
     /// Spans with a rise or with attempts, oldest first.
     pub spans: Vec<Span>,
 }
@@ -300,10 +313,20 @@ pub struct CodexKeyUsageResponse {
     pub cycle: Option<CycleUsage>,
 }
 
-/// Every cycle in `samples` that used any quota, oldest first, and the current
-/// one last even when unused. `samples` must be sorted by `started_at`;
-/// `attempts` may be in any order. `truncated` says that older samples exist
-/// than the ones given, so the first cycle may be cut short.
+/// Every cycle in `samples` that used any quota, oldest first by first sample,
+/// and the current one even when unused. `samples` must be sorted by
+/// `started_at`; `attempts` may be in any order. `truncated` says that older
+/// samples exist than the ones given, so the first cycle may be cut short.
+///
+/// Samples are grouped into weekly windows by the reset time they report;
+/// requests by time. A window's reset time is fixed at its first use, a week
+/// after it, so a window covers the week back from its reset time, cut short
+/// where the next one begins. Within a window, a drop in the percentage is
+/// quota coming back part-way, and starts a new cycle from the level it leaves.
+/// Upstream sometimes reports an old window again for a few minutes around a
+/// reset: such a sample goes to its own window, so it neither splits a cycle
+/// nor counts as use. The latest sample decides which cycle is current, so a
+/// window reported again is current again until a later one is.
 ///
 /// Running requests have no attempt row yet. `running_since` is the earliest
 /// time one of them can have started, or `None` when the account is idle;
@@ -314,37 +337,95 @@ pub(crate) fn cycles(
     running_since: Option<DateTime<Utc>>,
     truncated: bool,
 ) -> Vec<Cycle> {
-    if samples.is_empty() {
+    let Some(last) = samples.len().checked_sub(1) else {
         return Vec::new();
-    }
-    // A cycle starts where the reset time moves and the percentage starts
-    // over, or the old reset time has passed. A reset time that moves while
-    // the percentage carries on is a boundary change inside the cycle; an
-    // unused window (0%) has no fixed reset time yet and restarts on every
-    // sample.
-    let starts_cycle = |pair: &[WeeklySample]| {
-        let (previous, next) = (&pair[0], &pair[1]);
-        (next.reset_at - previous.reset_at).num_seconds().abs() > RESET_TOLERANCE_SECONDS
-            && (next.used < previous.used
-                || previous.used == 0.0
-                || previous.reset_at <= next.started_at)
     };
-    let mut bounds = vec![0];
-    bounds.extend(
-        samples
-            .windows(2)
-            .enumerate()
-            .filter(|(_, pair)| starts_cycle(pair))
-            .map(|(index, _)| index + 1),
-    );
-    bounds.push(samples.len());
-    // A reset time that moved later inside the cycle must not cut off the
-    // cycle's earlier requests, so the earlier of the two reset times counts.
-    // An early reset starts a cycle less than a week before its reset time,
-    // so the cycle cannot begin before the last sample of the previous one.
-    let started_at = |first: usize, end: usize| {
-        let start = samples[end - 1].reset_at.min(samples[first].reset_at)
-            - Duration::seconds(WEEK_SECONDS);
+    let near = |left: DateTime<Utc>, right: DateTime<Utc>| {
+        (left - right).num_seconds().abs() <= RESET_TOLERANCE_SECONDS
+    };
+
+    // Windows, by reset time. At 0% upstream reports a week from now on every
+    // sample, so only a sample with use names a window; the latest reset time
+    // reported for a window counts, as it drifts by seconds.
+    let mut windows: Vec<DateTime<Utc>> = Vec::new();
+    let mut window_of: Vec<Option<usize>> = vec![None; samples.len()];
+    for (index, sample) in samples.iter().enumerate() {
+        if sample.used <= 0.0 {
+            continue;
+        }
+        let known = windows
+            .iter()
+            .rposition(|&reset_at| near(reset_at, sample.reset_at));
+        // A reset time that moves while the percentage carries on, before the
+        // old reset time, is the window's boundary moving: it does not end.
+        let moved = || {
+            let previous = index.checked_sub(1)?;
+            let window = window_of[previous]?;
+            let before = &samples[previous];
+            (sample.used >= before.used && before.reset_at > sample.started_at).then_some(window)
+        };
+        let window = known.or_else(moved).unwrap_or_else(|| {
+            windows.push(sample.reset_at);
+            windows.len() - 1
+        });
+        windows[window] = sample.reset_at;
+        window_of[index] = Some(window);
+    }
+    // An unused sample reporting a window's reset time is that window's: its
+    // reset time was fixed at first use, before the first percent showed.
+    for (index, sample) in samples.iter().enumerate() {
+        if window_of[index].is_none() {
+            window_of[index] = windows
+                .iter()
+                .rposition(|&reset_at| near(reset_at, sample.reset_at));
+        }
+    }
+
+    // Cycles: a window's samples in order, cut where the percentage drops.
+    // Each is (its samples, the percentage already used when it began).
+    let mut drafts: Vec<(Vec<usize>, f64)> = Vec::new();
+    let mut open = std::collections::HashMap::<usize, usize>::new();
+    for (index, window) in window_of.iter().enumerate() {
+        let Some(window) = *window else { continue };
+        match open.get(&window).copied() {
+            Some(draft) => {
+                let previous = drafts[draft].0[drafts[draft].0.len() - 1];
+                if samples[index].used < samples[previous].used {
+                    // Quota came back: the level the drop leaves was used
+                    // before the new cycle, not in it.
+                    drafts.push((vec![index], samples[index].used));
+                    open.insert(window, drafts.len() - 1);
+                } else {
+                    drafts[draft].0.push(index);
+                }
+            }
+            None => {
+                drafts.push((vec![index], 0.0));
+                open.insert(window, drafts.len() - 1);
+            }
+        }
+    }
+    // The latest sample in no window: a new window not used yet is current.
+    if window_of[last].is_none() {
+        let first = (0..last)
+            .rev()
+            .take_while(|&index| {
+                window_of[index].is_none() && near(samples[index].reset_at, samples[last].reset_at)
+            })
+            .last()
+            .unwrap_or(last);
+        drafts.push(((first..=last).collect(), 0.0));
+    }
+
+    // A window covers the week back from its reset time; the earlier of two
+    // reset times counts, so a boundary that moved later does not cut off the
+    // cycle's earlier requests. An early reset starts a cycle less than a week
+    // before its reset time, so a cycle cannot begin before the sample that
+    // precedes its first.
+    let started_at = |indices: &[usize]| {
+        let (first, latest) = (indices[0], indices[indices.len() - 1]);
+        let start =
+            samples[first].reset_at.min(samples[latest].reset_at) - Duration::seconds(WEEK_SECONDS);
         match first.checked_sub(1) {
             Some(previous) => start.max(samples[previous].started_at),
             None => start,
@@ -354,35 +435,42 @@ pub(crate) fn cycles(
     attempts.sort_by_key(|attempt| attempt.finished_at);
     let finished_by =
         |time: DateTime<Utc>| attempts.partition_point(|attempt| attempt.finished_at <= time);
+    let starts: Vec<DateTime<Utc>> = drafts
+        .iter()
+        .map(|(indices, _)| started_at(indices))
+        .collect();
 
     let mut cycles = Vec::new();
-    for (position, range) in bounds.windows(2).enumerate() {
-        let (first, end) = (range[0], range[1]);
-        let cycle = &samples[first..end];
-        let ended = end < samples.len();
+    for (position, (indices, start_percent)) in drafts.iter().enumerate() {
+        let cycle: Vec<WeeklySample> = indices
+            .iter()
+            .map(|&index| samples[index].clone())
+            .collect();
+        let ended = !indices.contains(&last);
         if ended && cycle.iter().all(|sample| sample.used == 0.0) {
             continue;
         }
-        let cycle_started_at = started_at(first, end);
+        let cycle_started_at = starts[position];
         let from = finished_by(cycle_started_at);
         // Requests that finished after an ended cycle's last sample but before
         // the next cycle began still belong to it.
-        let to = match bounds.get(position + 2) {
-            Some(&next_end) => finished_by(started_at(end, next_end)).max(from),
+        let to = match starts.get(position + 1) {
+            Some(&next) => finished_by(next).max(from),
             None => attempts.len(),
         };
         let latest = &cycle[cycle.len() - 1];
         cycles.push(Cycle {
             first_sample_at: cycle[0].started_at,
             ended,
-            complete: first > 0 || !truncated,
+            complete: indices[0] > 0 || !truncated,
             started_at: cycle_started_at,
             reset_at: latest.reset_at,
             observed_at: latest.finished_at,
             used_percent: latest.used,
+            start_percent: *start_percent,
             spans: spans(
-                cycle,
-                cycle_started_at,
+                &cycle,
+                (cycle_started_at, *start_percent),
                 &attempts[from..to],
                 if ended { None } else { running_since },
                 ended,
@@ -392,19 +480,20 @@ pub(crate) fn cycles(
     cycles
 }
 
-/// Cuts a cycle into spans. `attempts` are the cycle's own, sorted by
-/// `finished_at`.
+/// Cuts a cycle into spans. The cycle starts at `cycle_started_at` with
+/// `start_percent` already used, zero unless the quota grew mid-window.
+/// `attempts` are the cycle's own, sorted by `finished_at`.
 fn spans(
     cycle: &[WeeklySample],
-    cycle_started_at: DateTime<Utc>,
+    (cycle_started_at, start_percent): (DateTime<Utc>, f64),
     attempts: &[&Attempt],
     running_since: Option<DateTime<Utc>>,
     ended: bool,
 ) -> Vec<Span> {
     let busy = busy_spans(attempts, running_since);
     let mut spans = Vec::new();
-    // The cycle starts at zero, so the first span runs from the cycle start.
-    let mut baseline = 0.0;
+    // The first span runs from the cycle start.
+    let mut baseline = start_percent;
     let mut boundary = cycle_started_at;
     let mut next_attempt = 0;
     for (index, sample) in cycle.iter().enumerate() {
@@ -428,7 +517,7 @@ fn spans(
             explaining.extend(running);
             later = rest;
         }
-        // A drop is an upstream correction, not negative use.
+        // A drop starts a new cycle, so this only guards the arithmetic.
         let rise = (sample.used - baseline).max(0.0);
         let provisional = !quiet && !ended;
         push_span(
@@ -542,6 +631,7 @@ pub(crate) fn summarize(cycle: &Cycle, weights: &Weights) -> CycleUsage {
         cycle_reset_at: cycle.reset_at,
         observed_at: cycle.observed_at,
         used_percent: cycle.used_percent,
+        start_percent: cycle.start_percent,
         keys: Vec::new(),
         external_points: 0.0,
         pending_points: 0.0,
@@ -846,7 +936,8 @@ pub(crate) async fn account_usage(
             let from = now - Duration::days(LOOKBACK_DAYS);
             let (samples, attempts) = load(conn, &account_id, from, None)?;
             Ok(cycles(&samples, &attempts, running_since, false)
-                .pop()
+                .into_iter()
+                .find(|cycle| !cycle.ended)
                 .map(|cycle| summarize(&cycle, &weights)))
         })
         .await

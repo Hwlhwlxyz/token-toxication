@@ -11,6 +11,7 @@ import { useSearchParams } from "react-router";
 
 import { getStoredToken } from "../api";
 import { formatDate, isCodexSubscriptionAuth } from "./helpers";
+import { KeyCapsView, loadKeyCaps, type KeyCapsResult } from "./key-account-caps";
 import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
 import {
@@ -42,6 +43,8 @@ type CycleUsage = {
   cycleResetAt: string;
   observedAt: string;
   usedPercent: number;
+  /** Used before the cycle began (quota came back part-way through a window); no key's share. */
+  startPercent: number;
   keys: KeyUsage[];
   externalPoints: number;
   pendingPoints: number;
@@ -84,6 +87,8 @@ export type StoredCycle = {
   /** Last sample of the cycle. */
   observedAt: string;
   usedPercent: number;
+  /** Used before the cycle began (quota came back part-way through a window); no key's share. */
+  startPercent: number;
   externalPoints: number;
   pendingPoints: number;
   keys: StoredKeyUsage[];
@@ -133,6 +138,7 @@ const copy = {
     share: "Weekly quota used",
     deleted: (id: string) => `Deleted key ${id}`,
     external: "Outside this relay",
+    before: "Used before this cycle began",
     pending: "Not attributed yet",
     provisional: "includes a provisional estimate",
     running: (count: number) =>
@@ -168,6 +174,7 @@ const copy = {
     share: "占周额度",
     deleted: (id: string) => `已删除的 Key ${id}`,
     external: "本服务之外的用量",
+    before: "本周期开始前已用",
     pending: "暂未归属",
     provisional: "含暂估",
     running: (count: number) => `该账号有 ${count} 个请求正在进行，最新数字为暂估。`,
@@ -230,6 +237,7 @@ function usageRows(cycle: CycleUsage, text: Copy): Row[] {
   });
   if (cycle.externalPoints > 0) rows.push(unattributed(text.external, cycle.externalPoints));
   if (cycle.pendingPoints > 0) rows.push(unattributed(text.pending, cycle.pendingPoints));
+  if (cycle.startPercent > 0) rows.push(unattributed(text.before, cycle.startPercent));
   return rows;
 }
 
@@ -339,6 +347,10 @@ export function KeyQuotaPage({ accounts }: { accounts: readonly AccountOption[] 
     accountId: string;
     result: KeyUsageCyclesResult;
   } | null>(null);
+  const [loadedCaps, setLoadedCaps] = useState<{
+    accountId: string;
+    result: KeyCapsResult;
+  } | null>(null);
 
   useEffect(() => {
     const request = loadKeyUsage(accountId);
@@ -350,9 +362,14 @@ export function KeyQuotaPage({ accounts }: { accounts: readonly AccountOption[] 
       if (cancelled) return;
       setLoaded({ accountId, refreshes, result });
       // The server answers these reads one at a time and gives up on one that
-      // waits a second, so the history is asked for after the current cycle.
+      // waits a second, so the history and then the caps are asked for after
+      // the current cycle.
       void loadKeyUsageCycles(accountId)?.then((cycles) => {
-        if (!cancelled) setLoadedCycles({ accountId, result: cycles });
+        if (cancelled) return;
+        setLoadedCycles({ accountId, result: cycles });
+        void loadKeyCaps(accountId)?.then((caps) => {
+          if (!cancelled) setLoadedCaps({ accountId, result: caps });
+        });
       });
     });
     return () => {
@@ -363,6 +380,7 @@ export function KeyQuotaPage({ accounts }: { accounts: readonly AccountOption[] 
   const current = loaded && loaded.accountId === accountId ? loaded : null;
   const currentCycles =
     loadedCycles && loadedCycles.accountId === accountId ? loadedCycles.result : null;
+  const currentCaps = loadedCaps && loadedCaps.accountId === accountId ? loadedCaps.result : null;
 
   return (
     <section className="flex min-w-0 flex-col gap-5" aria-label={text.pageTitle}>
@@ -397,6 +415,12 @@ export function KeyQuotaPage({ accounts }: { accounts: readonly AccountOption[] 
       ) : current ? (
         <>
           <KeyQuotaUsageView result={current.result} />
+          {currentCaps ? (
+            <KeyCapsView
+              result={currentCaps}
+              onSaved={(caps) => setLoadedCaps({ accountId: caps.accountId, result: { caps } })}
+            />
+          ) : null}
           {currentCycles ? <KeyQuotaCyclesView result={currentCycles} /> : null}
         </>
       ) : (
@@ -489,6 +513,7 @@ function cycleKeySummary(cycle: StoredCycle, text: Copy) {
   const parts = cycle.keys.map((key) => `${keyLabel(key, text)} ${percent(key.points)}`);
   if (cycle.externalPoints > 0) parts.push(`${text.external} ${percent(cycle.externalPoints)}`);
   if (cycle.pendingPoints > 0) parts.push(`${text.pending} ${percent(cycle.pendingPoints)}`);
+  if (cycle.startPercent > 0) parts.push(`${text.before} ${percent(cycle.startPercent)}`);
   return parts.join(" · ");
 }
 

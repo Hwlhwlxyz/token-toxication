@@ -28,6 +28,7 @@ const cycle = {
   cycleResetAt: "2026-12-14T00:00:00Z",
   observedAt: "2026-12-10T12:00:00Z",
   usedPercent: 16,
+  startPercent: 0,
   keys: [
     {
       apiKeyId: "key-named-0001",
@@ -142,6 +143,14 @@ describe("Current cycle", () => {
     expect(html).toContain("No price configured for: new-model, other.");
     expect(render({ usage: { runningRequests: 0, cycle } })).not.toContain("No price configured");
   });
+
+  it("lists what was used before a cycle that began when quota came back", () => {
+    const html = render({ usage: { runningRequests: 0, cycle: { ...cycle, startPercent: 10 } } });
+
+    expect(html).toContain("Used before this cycle began");
+    expect(html).toContain("10.0%");
+    expect(render({ usage: { runningRequests: 0, cycle } })).not.toContain("before this cycle");
+  });
 });
 
 const tokenCounts = { uncachedInputTokens: 0, cachedInputTokens: 0, outputTokens: 0 };
@@ -153,6 +162,7 @@ const closedCycle = {
   cycleResetAt: "2026-12-07T00:00:00Z",
   observedAt: "2026-12-05T18:00:00Z",
   usedPercent: 100,
+  startPercent: 0,
   externalPoints: 7.5,
   pendingPoints: 0,
   keys: [
@@ -203,6 +213,7 @@ const openCycle = {
   cycleResetAt: "2026-12-14T00:00:00Z",
   observedAt: "2026-12-10T12:00:00Z",
   usedPercent: 18,
+  startPercent: 0,
   externalPoints: 0,
   pendingPoints: 2,
   keys: [

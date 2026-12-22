@@ -36,6 +36,7 @@ const openCycle: StoredCycle = {
   cycleResetAt: "2026-12-15T00:00:00Z",
   observedAt: "2026-12-10T12:00:00Z",
   usedPercent: 42,
+  startPercent: 0,
   externalPoints: 1.5,
   pendingPoints: 0,
   keys: [

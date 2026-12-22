@@ -22,7 +22,7 @@ use std::{
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::params;
 
-use super::{LOOKBACK_DAYS, SETTLE_SECONDS, cycles, load, running_since};
+use super::{LOOKBACK_DAYS, SETTLE_SECONDS, caps, cycles, load, running_since};
 use crate::{AppState, codex_subscription::is_codex_subscription_auth, db::Db, error::AppError};
 
 const TICK: StdDuration = StdDuration::from_secs(60);
@@ -48,6 +48,9 @@ pub(crate) fn last_pass_at() -> Option<DateTime<Utc>> {
 
 pub fn spawn(state: AppState) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        // Caps apply from what is already stored, before the first pass, which
+        // can take a while.
+        refresh_caps(&state).await;
         let mut interval = tokio::time::interval(TICK);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut shutdown = state.shutdown.subscribe();
@@ -132,6 +135,13 @@ async fn record_accounts(state: &AppState, recorded: &mut HashMap<String, i64>) 
         }
     }
     LAST_PASS_MS.store(now.timestamp_millis(), Ordering::Relaxed);
+    refresh_caps(state).await;
+}
+
+async fn refresh_caps(state: &AppState) {
+    if let Err(error) = caps::refresh(state).await {
+        tracing::warn!(%error, "key cap refresh failed");
+    }
 }
 
 #[derive(Debug, Clone, Copy)]

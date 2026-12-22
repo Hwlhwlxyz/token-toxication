@@ -589,19 +589,101 @@ fn an_unused_window_with_a_floating_reset_time_starts_at_first_use() {
     assert_eq!(usage.external_points, 0.0);
 }
 
+/// The samples of 2026-12-19, four minutes apart: upstream reset the window
+/// early, then reported the old one again for eight minutes.
+fn reset_with_old_window_reported_again() -> Vec<WeeklySample> {
+    let old = |seconds: i64| WeeklySample {
+        reset_at: at(100_000),
+        ..sample(seconds, 34.0)
+    };
+    let floating = |seconds: i64| WeeklySample {
+        reset_at: at(seconds + WEEK_SECONDS),
+        ..sample(seconds, 0.0)
+    };
+    let new = |seconds: i64, used: f64| WeeklySample {
+        reset_at: at(1460 + WEEK_SECONDS),
+        ..sample(seconds, used)
+    };
+    vec![
+        old(0),
+        old(240),
+        floating(480),
+        old(720),
+        old(960),
+        floating(1200),
+        floating(1440),
+        new(1500, 0.0),
+        new(1680, 1.0),
+        new(1920, 2.0),
+    ]
+}
+
 #[test]
-fn a_drop_inside_a_cycle_counts_as_zero_and_later_rises_still_count() {
-    let usage = attribute(
-        &[sample(0, 20.0), sample(300, 18.0), sample(900, 21.0)],
+fn an_old_window_reported_again_around_a_reset_neither_splits_a_cycle_nor_counts_as_use() {
+    let found = cycles(
+        &reset_with_old_window_reported_again(),
+        &[
+            attempt("during", 500, 700, (100, 0, 0)),
+            attempt("new", 1550, 1600, (100, 0, 0)),
+        ],
+        None,
+        false,
+    );
+    // The old window and the new one; nothing in between.
+    assert_eq!(found.len(), 2);
+    let (old, new) = (&found[0], &found[1]);
+    assert!(old.ended && !new.ended);
+    assert_eq!((old.observed_at, old.used_percent), (at(961), 34.0));
+    // A request while upstream wavered is not charged the old window's 34%.
+    assert_eq!(points(&usage(old), "during"), 0.0);
+    // The new window began at first use, a week before its reset time.
+    assert_eq!(new.first_sample_at, at(1440));
+    assert_eq!(new.started_at, at(1440));
+    assert!(close(points(&usage(new), "new"), 1.0));
+}
+
+#[test]
+fn the_latest_sample_decides_the_current_cycle_while_upstream_wavers() {
+    let samples = reset_with_old_window_reported_again();
+    // The reset is first reported: the old cycle has ended, and the new,
+    // unused window is current.
+    let found = cycles(&samples[..3], &[], None, false);
+    let current: Vec<_> = found.iter().filter(|cycle| !cycle.ended).collect();
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0].used_percent, 0.0);
+    assert!(found[0].ended && found[0].used_percent == 34.0);
+    // The old window is reported again: it is current again, still one cycle.
+    let found = cycles(&samples[..4], &[], None, false);
+    assert_eq!(found.len(), 1);
+    assert!(!found[0].ended);
+    assert_eq!(
+        (found[0].observed_at, found[0].used_percent),
+        (at(721), 34.0)
+    );
+}
+
+#[test]
+fn a_drop_with_the_reset_time_unchanged_starts_a_cycle_from_the_level_it_leaves() {
+    // The quota grew from 80% used to 60% while the reset time stayed.
+    let found = cycles(
+        &[sample(0, 80.0), sample(300, 60.0), sample(900, 63.0)],
         &[
             attempt("a", 100, 200, (100, 0, 0)),
             attempt("b", 400, 500, (100, 0, 0)),
         ],
         None,
-    )
-    .expect("cycle");
+        false,
+    );
+    assert_eq!(found.len(), 2);
+    assert!(found[0].ended);
+    assert_eq!(found[1].first_sample_at, at(300));
+    // The 60% the drop leaves was used before the new cycle: nobody is
+    // charged for it, and only the rise after it counts.
+    let usage = usage(&found[1]);
+    assert_eq!(usage.used_percent, 63.0);
     assert_eq!(points(&usage, "a"), 0.0);
     assert!(close(points(&usage, "b"), 3.0));
+    assert_eq!((usage.external_points, usage.pending_points), (0.0, 0.0));
 }
 
 #[tokio::test]
@@ -714,11 +796,11 @@ fn storable_cycles() -> Vec<Cycle> {
     )
 }
 
-/// How `cycle` reads back once stored: nothing says whether a stored cycle
-/// has ended but `closed`, and only complete cycles are stored.
+/// How `cycle` reads back once stored: only complete cycles are stored, and a
+/// closed one has ended.
 fn as_stored(cycle: &Cycle, closed: bool) -> (Cycle, bool) {
     let cycle = Cycle {
-        ended: closed,
+        ended: cycle.ended || closed,
         complete: true,
         ..cycle.clone()
     };
@@ -862,6 +944,8 @@ async fn the_recorder_stores_each_cycle_and_closes_one_once_no_request_can_still
     let read = stored(&db, "account-a").await;
     assert_eq!(read.len(), 2);
     assert!(read.iter().all(|(_, closed)| !closed));
+    // Not closed yet, but known to have ended: a later cycle has begun.
+    assert_eq!((read[0].0.ended, read[1].0.ended), (false, true));
 
     let written = record_account(&db, "account-a", pass(1900))
         .await
@@ -1092,7 +1176,7 @@ fn model_rates_leave_out_spans_after_the_quota_is_used_up() {
 
 /// A state for serving the whole app in tests. Its config comes from the
 /// command-line defaults, so a new upstream setting does not break it.
-fn relay_test_state(db: Db) -> AppState {
+pub(super) fn relay_test_state(db: Db) -> AppState {
     use std::{sync::Arc, time::Duration as StdDuration};
 
     #[derive(clap::Parser)]
@@ -1141,7 +1225,7 @@ fn relay_test_state(db: Db) -> AppState {
     }
 }
 
-async fn create_key(
+pub(super) async fn create_key(
     db: &Db,
     name: &str,
     secret: &str,

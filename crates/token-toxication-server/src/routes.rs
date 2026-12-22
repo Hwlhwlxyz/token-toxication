@@ -141,6 +141,7 @@ pub fn admin_routes(state: AppState) -> Router<AppState> {
             patch(update_provider_model_route).delete(delete_provider_model_route),
         )
         .route("/request-logs", get(list_request_logs))
+        .merge(crate::api_key_quota_usage::admin_routes())
         .route_layer(middleware::from_fn_with_state(state, require_admin));
 
     Router::new()

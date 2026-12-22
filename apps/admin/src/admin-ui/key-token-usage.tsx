@@ -60,6 +60,7 @@ const copy = {
     total: "Total",
     deleted: (id: string) => `Deleted key ${id}`,
     external: "Outside this relay",
+    before: "Used before this cycle began",
     pending: "Not attributed yet",
     ratesTitle: "What one percent of the weekly quota buys",
     ratesBody: (cycles: number) =>
@@ -106,6 +107,7 @@ const copy = {
     total: "合计",
     deleted: (id: string) => `已删除的 Key ${id}`,
     external: "本服务之外的用量",
+    before: "本周期开始前已用",
     pending: "暂未归属",
     ratesTitle: "1% 周额度大约对应多少用量",
     ratesBody: (cycles: number) =>
@@ -209,6 +211,7 @@ function CurrentCycleView({ cycle, text }: { cycle: StoredCycle | undefined; tex
   const unattributed = [
     { label: text.external, points: cycle.externalPoints },
     { label: text.pending, points: cycle.pendingPoints },
+    { label: text.before, points: cycle.startPercent },
   ].filter((row) => row.points > 0);
   const sharedOut =
     cycle.keys.reduce((sum, key) => sum + key.points, 0) +
